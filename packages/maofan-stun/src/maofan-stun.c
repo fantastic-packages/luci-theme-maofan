@@ -11,6 +11,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <getopt.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -675,6 +676,27 @@ static void print_result(int ok, const char *server, uint16_t port,
 	printf("}\n");
 }
 
+static const char *maofan_stun_help(void) {
+	const char *help =
+		"Usage:\n"
+		" maofan-stun [options]\n"
+		"\n"
+		"Options:\n"
+		" -h <addr>            STUN server hostname or IPv4 address\n"
+		"                       (default: stun6.gou.fan)\n"
+		" -p <port>            STUN server UDP port (default: 3478)\n"
+		" -a <addr>            override the STUN server IPv4 address\n"
+		" -b <addr>            local WAN IPv4 address to bind UDP sockets\n"
+		" -i <interface>       network interface for WAN-bound UDP sockets\n"
+		" -d <addr>            DNS server IPv4 address (repeatable, max 4)\n"
+		"                       (default: 223.5.5.5, 119.29.29.29)\n"
+		" -t <milliseconds>    request timeout (300-5000 ms, default: 1500)\n"
+		" -V                   show version\n"
+		" -H, --help           display this help and exit\n";
+
+	return help;
+}
+
 int main(int argc, char **argv) {
 	const char *host = "stun6.gou.fan";
 	uint16_t port = 3478;
@@ -685,8 +707,13 @@ int main(int argc, char **argv) {
 	int dns_cnt = 0;
 	int timeout_ms = 1500;
 
+	static const struct option long_options[] = {
+		{ "help", no_argument, NULL, 'H' },
+		{ NULL, 0, NULL, 0 }
+	};
+
 	int opt;
-	while ((opt = getopt(argc, argv, "h:p:a:b:i:d:t:V")) != -1) {
+	while ((opt = getopt_long(argc, argv, "h:p:a:b:i:d:t:VH", long_options, NULL)) != -1) {
 		switch (opt) {
 			case 'h': host = optarg; break;
 			case 'p': port = (uint16_t)atoi(optarg); break;
@@ -704,7 +731,11 @@ int main(int argc, char **argv) {
 			case 'V':
 				printf("maofan-stun %s\n", MAOFAN_STUN_VER);
 				return 0;
+			case 'H':
+				printf("%s", maofan_stun_help());
+				return 0;
 			default:
+				fprintf(stderr, "%s", maofan_stun_help());
 				return 2;
 		}
 	}
