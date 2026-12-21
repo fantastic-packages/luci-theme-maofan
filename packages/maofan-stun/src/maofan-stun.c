@@ -431,6 +431,72 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 	return 0;
 }
 
+static void make_nat_note(const char *map_type, const char *filter_type,
+                          char *out, size_t out_sz) {
+	static const char *const nat_names[3][3] = {
+		{ "NAT1（全锥形）", "NAT2（受限锥形）", "NAT3（端口受限锥形）" },
+		{ "NAT4", "NAT5", "NAT6" },
+		{ "NAT7", "NAT8", "NAT9（对称形）" }
+	};
+	int map_index = -1, filter_index = -1;
+	const char *map_note, *filter_note;
+
+	if (!out || !out_sz) return;
+	out[0] = '\0';
+
+	if (!map_type) map_type = "Unknown";
+	if (!filter_type) filter_type = "Unknown";
+
+	if (!strcmp(map_type, "EndpointIndependent")) {
+		map_index = 0;
+		map_note = "映射与目的 IP 地址及端口无关";
+	} else if (!strcmp(map_type, "AddressDependent")) {
+		map_index = 1;
+		map_note = "映射取决于目的 IP 地址";
+	} else if (!strcmp(map_type, "AddressAndPortDependent")) {
+		map_index = 2;
+		map_note = "映射取决于目的 IP 地址及端口";
+	} else if (!strcmp(map_type, "UnsupportedServer")) {
+		map_note = "服务器不支持映射行为测试";
+	} else if (!strcmp(map_type, "Fail")) {
+		map_note = "映射行为测试失败";
+	} else {
+		map_note = "映射行为未知";
+	}
+
+	if (!strcmp(filter_type, "EndpointIndependent")) {
+		filter_index = 0;
+		filter_note = "允许来自任意 IP 地址和端口的数据包";
+	} else if (!strcmp(filter_type, "AddressDependent")) {
+		filter_index = 1;
+		filter_note = "仅允许来自此前通信过的目的 IP 地址的数据包";
+	} else if (!strcmp(filter_type, "AddressAndPortDependent")) {
+		filter_index = 2;
+		filter_note = "仅允许来自此前通信过的目的 IP 地址及端口的数据包";
+	} else if (!strcmp(filter_type, "UnsupportedServer")) {
+		filter_note = "服务器不支持过滤行为测试";
+	} else if (!strcmp(filter_type, "None")) {
+		filter_note = "过滤行为测试不适用（仅适用于 UDP）";
+	} else {
+		filter_note = "过滤行为未知";
+	}
+
+	/* A direct public address is not a NAT behavior type. */
+	if (!strcmp(map_type, "Direct")) {
+		snprintf(out, out_sz, "Direct（无 NAT）：本次 UDP 探测未观察到地址或端口转换；过滤行为：%s",
+		         filter_note);
+		return;
+	}
+
+	if (map_index >= 0 && filter_index >= 0) {
+		snprintf(out, out_sz, "%s：%s；%s",
+		         nat_names[map_index][filter_index], map_note, filter_note);
+	} else {
+		snprintf(out, out_sz, "映射行为：%s；过滤行为：%s",
+		         map_note, filter_note);
+	}
+}
+
 static void print_result(int ok, const char *server, uint16_t port,
                          const char *resolved_ip, const char *public_ip, uint16_t public_port,
                          const char *map_type, const char *filter_type, const char *code,
@@ -594,20 +660,16 @@ int main(int argc, char **argv) {
 	 */
 	/* Filtering Behavior Test */
 	const char *filter_type;
-	const char *filter_note;
 	stun_resp_t result_filter;
 	/* CHANGE-REQUEST IP + Port (0x06) */
 	if (stun_request(fd, ip1, server_port, 0x06, 1, ip1, server_port, timeout_ms, &result_filter)) {
 		filter_type = "EndpointIndependent";
-		filter_note = "NAT1（全锥形）：映射一致，允许任意外部主机主动回连";
 	/* CHANGE-REQUEST Port (0x02) */
 	} else if (stun_request(fd, ip1, server_port, 0x02, 2, ip1, server_port, timeout_ms, &result_filter)) {
 		filter_type = "AddressDependent";
-		filter_note = "NAT2（受限锥形）：映射一致，同 IP 换端口可回连";
 	/* Address and Port Dependent OR Unsupported Server */
 	} else {
 		filter_type = "AddressAndPortDependent";
-		filter_note = "NAT3（端口受限锥形）：映射一致，仅原 IP 与原端口可回连";
 	}
 
 	/*
@@ -615,55 +677,50 @@ int main(int argc, char **argv) {
 	 */
 	/* Mapping Behavior Test */
 	const char *map_type;
-	const char *map_note;
 	stun_resp_t result_map;
 	struct in_addr wan_in;
 	/* Direct Mapping */
 	if (wan_ip && wan_ip[0] && inet_pton(AF_INET, wan_ip, &wan_in) == 1 &&
 	    result_bind.mapped.ip == wan_in.s_addr && result_bind.mapped.port == bind_port) {
+		map_type = "Direct";
+	/* Mapping Test II: OTHER-ADDRESS, server_port */
+	} else if (!stun_request(fd, result_bind.other.ip, server_port, 0, 0,
+	                         result_bind.other.ip, server_port, timeout_ms, &result_map)) {
 		close(fd);
-		print_result(1, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "Direct", filter_type, "ok",
-		             "本次 UDP 探测未观察到地址或端口转换", NULL);
-		return 0;
-	}
-	/* OTHER-ADDRESS, server_port */
-	if (!stun_request(fd, result_bind.other.ip, server_port, 0, 0,
-	                  result_bind.other.ip, server_port, timeout_ms, &result_map)) {
-		close(fd);
-		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "unknown", filter_type, "server_failed",
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+		             "unknown", filter_type, "server_failed",
 		             "已获取公网 IPv4；服务器备用地址无响应，无法完成 NAT 细分",
 		             "STUN 备用地址无响应");
 		return 1;
-	/* EndpointIndependent Mapping */
-	} else if (result_map.mapped.ip == result_bind.mapped.ip && result_map.mapped.port == result_bind.mapped.port) {
-		close(fd);
-		print_result(1, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "EndpointIndependent", filter_type, "ok",
-		             "NAT1（全锥形）：映射一致，允许任意外部主机主动回连", NULL);
-		return 0;
-	}
-	/* OTHER-ADDRESS */
-	stun_resp_t result_map2;
-	if (!stun_request(fd, result_bind.other.ip, result_bind.other.port, 0, 0,
-	                  result_bind.other.ip, result_bind.other.port, timeout_ms, &result_map2)) {
-		close(fd);
-		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "unknown", filter_type, "server_failed",
-		             "已获取公网 IPv4；服务器备用地址无响应，无法完成 NAT 细分",
-		             "STUN 备用地址无响应");
-		return 1;
-	/* AddressDependent Mapping */
-	} else if (result_map2.mapped.ip == result_map.mapped.ip && result_map2.mapped.port == result_map.mapped.port) {
-		close(fd);
-		print_result(1, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "AddressDependent", filter_type, "ok",
-		             "NAT2（受限锥形）：映射一致，同 IP 换端口可回连", NULL);
-		return 0;
-	/* AddressAndPortDependent Mapping */
+	/* Endpoint-Independent Mapping */
+	} else if (result_map.mapped.ip == result_bind.mapped.ip &&
+	           result_map.mapped.port == result_bind.mapped.port) {
+		map_type = "EndpointIndependent";
 	} else {
-		close(fd);
-		print_result(1, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "AddressAndPortDependent", filter_type, "ok",
-		             "NAT4（对称形）：访问不同目标的 UDP 公网映射不同", NULL);
-		return 0;
+		/* Mapping Test III: OTHER-ADDRESS */
+		stun_resp_t result_map2;
+		if (!stun_request(fd, result_bind.other.ip, result_bind.other.port, 0, 0,
+		                  result_bind.other.ip, result_bind.other.port, timeout_ms, &result_map2)) {
+			close(fd);
+			print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+			             "unknown", filter_type, "server_failed",
+			             "已获取公网 IPv4；服务器备用地址无响应，无法完成 NAT 细分",
+			             "STUN 备用地址无响应");
+			return 1;
+		/* Address-Dependent Mapping */
+		} else if (result_map2.mapped.ip == result_map.mapped.ip &&
+		           result_map2.mapped.port == result_map.mapped.port) {
+			map_type = "AddressDependent";
+		/* Address and Port-Dependent Mapping */
+		} else {
+			map_type = "AddressAndPortDependent";
+		}
 	}
 
 	close(fd);
+	char note[512];
+	make_nat_note(map_type, filter_type, note, sizeof(note));
+	print_result(1, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+	             map_type, filter_type, "ok", note, NULL);
 	return 0;
 }
