@@ -616,7 +616,7 @@ int main(int argc, char **argv) {
 	/* Resolve Server IPv4 Address */
 	uint32_t ip1 = 0;
 	if (!resolve_host(server, overwrite_ip, wan_ip, wan_dev, dns_list, dns_count, timeout_ms, &ip1)) {
-		print_result(0, server, server_port, NULL, NULL, 0, "unknown", "unknown", "dns_failed",
+		print_result(0, server, server_port, NULL, NULL, 0, "Unknown", "Unknown", "DnsFailed",
 		             "STUN 服务器无可用 IPv4 解析", "STUN 服务器无可用 IPv4 解析");
 		return 1;
 	}
@@ -627,7 +627,7 @@ int main(int argc, char **argv) {
 	uint16_t bind_port = 0;
 	int fd = create_bound_udp(wan_ip, wan_dev, local_port, &bind_port);
 	if (fd < 0) {
-		print_result(0, server, server_port, ip1_str, NULL, 0, "unknown", "unknown", "bind_failed",
+		print_result(0, server, server_port, ip1_str, NULL, 0, "Unknown", "Unknown", "BindFailed",
 		             "无法绑定 WAN 出口 UDP 套接字", "无法绑定 WAN 出口 UDP 套接字");
 		return 1;
 	}
@@ -636,7 +636,7 @@ int main(int argc, char **argv) {
 	stun_resp_t result_bind;
 	if (!stun_request(fd, ip1, server_port, 0, 0, ip1, server_port, timeout_ms, &result_bind)) {
 		close(fd);
-		print_result(0, server, server_port, ip1_str, NULL, 0, "unknown", "unknown", "server_failed",
+		print_result(0, server, server_port, ip1_str, NULL, 0, "Unknown", "Unknown", "ServerFailed",
 		             "STUN 服务器无响应或返回不兼容", "STUN 服务器无响应或返回不兼容");
 		return 1;
 	}
@@ -647,7 +647,7 @@ int main(int argc, char **argv) {
 	/* OTHER-ADDRESS check */
 	if (!result_bind.other.valid || result_bind.other.ip == ip1 || result_bind.other.port == server_port) {
 		close(fd);
-		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "unknown", "unknown", "unsupported_server",
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "Unknown", "Unknown", "unsupported_server",
 		             "已获取公网 IPv4；服务器未返回完整探测所需的替代地址",
 		             "服务器未返回 OTHER-ADDRESS/CHANGED-ADDRESS");
 		return 0;
@@ -688,7 +688,7 @@ int main(int argc, char **argv) {
 	                         result_bind.other.ip, server_port, timeout_ms, &result_map)) {
 		close(fd);
 		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
-		             "unknown", filter_type, "server_failed",
+		             "Unknown", filter_type, "server_failed",
 		             "已获取公网 IPv4；服务器备用地址无响应，无法完成 NAT 细分",
 		             "STUN 备用地址无响应");
 		return 1;
@@ -703,7 +703,7 @@ int main(int argc, char **argv) {
 		                  result_bind.other.ip, result_bind.other.port, timeout_ms, &result_map2)) {
 			close(fd);
 			print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
-			             "unknown", filter_type, "server_failed",
+			             "Unknown", filter_type, "server_failed",
 			             "已获取公网 IPv4；服务器备用地址无响应，无法完成 NAT 细分",
 			             "STUN 备用地址无响应");
 			return 1;
@@ -721,6 +721,6 @@ int main(int argc, char **argv) {
 	char note[512];
 	make_nat_note(map_type, filter_type, note, sizeof(note));
 	print_result(1, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
-	             map_type, filter_type, "ok", note, NULL);
+	             map_type, filter_type, "Ok", note, NULL);
 	return 0;
 }
