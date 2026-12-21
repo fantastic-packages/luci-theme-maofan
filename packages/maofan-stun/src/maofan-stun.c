@@ -267,12 +267,12 @@ static int query_dns_a_direct(const char *domain, const char *dns_ip,
 	return 0;
 }
 
-static int resolve_host(const char *host, const char *forced_ip,
+static int resolve_host(const char *host, const char *overwrite_ip,
                         const char *wan_ip, const char *wan_dev,
-                        const char **dns_list, int dns_cnt,
+                        const char **dns_list, int dns_count,
                         int timeout_ms, uint32_t *out_ip) {
 	struct in_addr in;
-	if (forced_ip && forced_ip[0] && inet_pton(AF_INET, forced_ip, &in) == 1) {
+	if (overwrite_ip && overwrite_ip[0] && inet_pton(AF_INET, overwrite_ip, &in) == 1) {
 		*out_ip = in.s_addr;
 		return 1;
 	}
@@ -307,7 +307,7 @@ static int resolve_host(const char *host, const char *forced_ip,
 
 	/* 2. Bypass Fake-IP via direct WAN UDP DNS queries */
 	const char *defaults[2] = { "223.5.5.5", "119.29.29.29" };
-	for (int i = 0; i < dns_cnt; i++) {
+	for (int i = 0; i < dns_count; i++) {
 		if (query_dns_a_direct(host, dns_list[i], wan_ip, wan_dev, timeout_ms, out_ip))
 			return 1;
 	}
@@ -679,32 +679,34 @@ static void print_result(int ok, const char *server, uint16_t port,
 static const char *maofan_stun_help(void) {
 	const char *help =
 		"Usage:\n"
-		" maofan-stun [options]\n"
+		" maofan-stun [options] [server] [port]\n"
 		"\n"
 		"Options:\n"
-		" -h <addr>            STUN server hostname or IPv4 address\n"
-		"                       (default: stun6.gou.fan)\n"
-		" -p <port>            STUN server UDP port (default: 3478)\n"
-		" -a <addr>            override the STUN server IPv4 address\n"
 		" -b <addr>            local WAN IPv4 address to bind UDP sockets\n"
 		" -i <interface>       network interface for WAN-bound UDP sockets\n"
+		" -a <addr>            override the STUN server IPv4 address\n"
 		" -d <addr>            DNS server IPv4 address (repeatable, max 4)\n"
 		"                       (default: 223.5.5.5, 119.29.29.29)\n"
 		" -t <milliseconds>    request timeout (300-5000 ms, default: 1500)\n"
 		" -V                   show version\n"
-		" -H, --help           display this help and exit\n";
+		" -H, --help           display this help and exit\n"
+		"\n"
+		"Arguments:\n"
+		" [server]             STUN server hostname or IPv4 address\n"
+		"                       (default: stun6.gou.fan)\n"
+		" [port]               STUN server UDP port (default: 3478)\n";
 
 	return help;
 }
 
 int main(int argc, char **argv) {
-	const char *host = "stun6.gou.fan";
-	uint16_t port = 3478;
-	const char *forced_ip = NULL;
+	const char *server = "stun6.gou.fan";
+	uint16_t server_port = 3478;
 	const char *wan_ip = NULL;
 	const char *wan_dev = NULL;
+	const char *overwrite_ip = NULL;
 	const char *dns_list[4];
-	int dns_cnt = 0;
+	int dns_count = 0;
 	int timeout_ms = 1500;
 
 	static const struct option long_options[] = {
@@ -713,15 +715,13 @@ int main(int argc, char **argv) {
 	};
 
 	int opt;
-	while ((opt = getopt_long(argc, argv, "h:p:a:b:i:d:t:VH", long_options, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "b:i:a:d:t:VH", long_options, NULL)) != -1) {
 		switch (opt) {
-			case 'h': host = optarg; break;
-			case 'p': port = (uint16_t)atoi(optarg); break;
-			case 'a': forced_ip = optarg; break;
 			case 'b': wan_ip = optarg; break;
 			case 'i': wan_dev = optarg; break;
+			case 'a': overwrite_ip = optarg; break;
 			case 'd':
-				if (dns_cnt < 4) dns_list[dns_cnt++] = optarg;
+				if (dns_count < 4) dns_list[dns_count++] = optarg;
 				break;
 			case 't':
 				timeout_ms = atoi(optarg);
@@ -739,11 +739,21 @@ int main(int argc, char **argv) {
 				return 2;
 		}
 	}
-	if (!port) port = 3478;
+
+	switch (argc - optind) {
+		case 1:
+			server = argv[optind];
+			break;
+		case 2:
+			server = argv[optind];
+			server_port = (uint16_t)atoi(argv[optind + 1]);
+			if (!server_port) server_port = 3478;
+			break;
+	}
 
 	uint32_t ip1 = 0;
-	if (!resolve_host(host, forced_ip, wan_ip, wan_dev, dns_list, dns_cnt, timeout_ms, &ip1)) {
-		print_result(0, host, port, NULL, NULL, 0, "unknown", "dns_failed",
+	if (!resolve_host(server, overwrite_ip, wan_ip, wan_dev, dns_list, dns_count, timeout_ms, &ip1)) {
+		print_result(0, server, server_port, NULL, NULL, 0, "unknown", "dns_failed",
 		             "STUN 服务器无可用 IPv4 解析", "STUN 服务器无可用 IPv4 解析");
 		return 1;
 	}
@@ -754,15 +764,15 @@ int main(int argc, char **argv) {
 	uint16_t local_port_a = 0;
 	int fd_a = create_bound_udp(wan_ip, wan_dev, &local_port_a);
 	if (fd_a < 0) {
-		print_result(0, host, port, ip1_str, NULL, 0, "unknown", "bind_failed",
+		print_result(0, server, server_port, ip1_str, NULL, 0, "unknown", "bind_failed",
 		             "无法绑定 WAN 出口 UDP 套接字", "无法绑定 WAN 出口 UDP 套接字");
 		return 1;
 	}
 
 	stun_resp_t r1;
-	if (!stun_request(fd_a, ip1, port, 0, 0, ip1, port, timeout_ms, &r1)) {
+	if (!stun_request(fd_a, ip1, server_port, 0, 0, ip1, server_port, timeout_ms, &r1)) {
 		close(fd_a);
-		print_result(0, host, port, ip1_str, NULL, 0, "unknown", "timeout",
+		print_result(0, server, server_port, ip1_str, NULL, 0, "unknown", "timeout",
 		             "STUN 服务器无响应或返回不兼容", "STUN 服务器无响应或返回不兼容");
 		return 1;
 	}
@@ -775,14 +785,14 @@ int main(int argc, char **argv) {
 	if (wan_ip && wan_ip[0] && inet_pton(AF_INET, wan_ip, &wan_in) == 1 &&
 	    r1.mapped.ip == wan_in.s_addr && r1.mapped.port == local_port_a) {
 		close(fd_a);
-		print_result(1, host, port, ip1_str, pub_str, r1.mapped.port, "open", "ok",
+		print_result(1, server, server_port, ip1_str, pub_str, r1.mapped.port, "open", "ok",
 		             "本次 UDP 探测未观察到地址或端口转换", NULL);
 		return 0;
 	}
 
-	if (!r1.other.valid || r1.other.ip == ip1 || r1.other.port == port) {
+	if (!r1.other.valid || r1.other.ip == ip1 || r1.other.port == server_port) {
 		close(fd_a);
-		print_result(0, host, port, ip1_str, pub_str, r1.mapped.port, "unknown", "no_other",
+		print_result(0, server, server_port, ip1_str, pub_str, r1.mapped.port, "unknown", "no_other",
 		             "已获取公网 IPv4；服务器未返回完整探测所需的替代地址",
 		             "服务器未返回 OTHER-ADDRESS/CHANGED-ADDRESS");
 		return 0;
@@ -795,14 +805,14 @@ int main(int argc, char **argv) {
 	close(fd_a);
 
 	if (!got_r2) {
-		print_result(0, host, port, ip1_str, pub_str, r1.mapped.port, "unknown", "other_timeout",
+		print_result(0, server, server_port, ip1_str, pub_str, r1.mapped.port, "unknown", "other_timeout",
 		             "已获取公网 IPv4；服务器备用地址无响应，无法完成 NAT 细分",
 		             "STUN 备用地址无响应");
 		return 0;
 	}
 
 	if (r2.mapped.ip != r1.mapped.ip || r2.mapped.port != r1.mapped.port) {
-		print_result(1, host, port, ip1_str, pub_str, r1.mapped.port, "symmetric", "ok",
+		print_result(1, server, server_port, ip1_str, pub_str, r1.mapped.port, "symmetric", "ok",
 		             "NAT4（对称形）：访问不同目标的 UDP 公网映射不同", NULL);
 		return 0;
 	}
@@ -811,16 +821,16 @@ int main(int argc, char **argv) {
 	uint16_t local_port_b = 0;
 	int fd_b = create_bound_udp(wan_ip, wan_dev, &local_port_b);
 	if (fd_b < 0) {
-		print_result(0, host, port, ip1_str, pub_str, r1.mapped.port, "unknown", "bind_failed",
+		print_result(0, server, server_port, ip1_str, pub_str, r1.mapped.port, "unknown", "bind_failed",
 		             "无法创建过滤行为探测套接字", "无法创建过滤行为探测套接字");
 		return 1;
 	}
 
 	/* Establish mapping strictly to (ip1, port) only */
 	stun_resp_t rb;
-	if (!stun_request(fd_b, ip1, port, 0, 0, ip1, port, timeout_ms, &rb)) {
+	if (!stun_request(fd_b, ip1, server_port, 0, 0, ip1, server_port, timeout_ms, &rb)) {
 		close(fd_b);
-		print_result(0, host, port, ip1_str, pub_str, r1.mapped.port, "unknown", "timeout",
+		print_result(0, server, server_port, ip1_str, pub_str, r1.mapped.port, "unknown", "timeout",
 		             "过滤探测握手失败", "过滤探测握手失败");
 		return 1;
 	}
@@ -836,26 +846,26 @@ int main(int argc, char **argv) {
 
 	/* Filtering Test 1: CHANGE-REQUEST IP + Port (0x06) -> NAT1 Full Cone */
 	stun_resp_t rc;
-	if (stun_request(fd_b, ip1, port, 0x06, 1, ip1, port, timeout_ms, &rc)) {
+	if (stun_request(fd_b, ip1, server_port, 0x06, 1, ip1, server_port, timeout_ms, &rc)) {
 		pinhole_close();
 		close(fd_b);
-		print_result(1, host, port, ip1_str, pub_str, r1.mapped.port, "full-cone", "ok",
+		print_result(1, server, server_port, ip1_str, pub_str, r1.mapped.port, "full-cone", "ok",
 		             "NAT1（全锥形）：映射一致，允许任意外部主机主动回连", NULL);
 		return 0;
 	}
 
 	/* Filtering Test 2: CHANGE-REQUEST Port only (0x02) -> NAT2 Restricted vs NAT3 Port-Restricted */
-	if (stun_request(fd_b, ip1, port, 0x02, 2, ip1, port, timeout_ms, &rc)) {
+	if (stun_request(fd_b, ip1, server_port, 0x02, 2, ip1, server_port, timeout_ms, &rc)) {
 		pinhole_close();
 		close(fd_b);
-		print_result(1, host, port, ip1_str, pub_str, r1.mapped.port, "restricted", "ok",
+		print_result(1, server, server_port, ip1_str, pub_str, r1.mapped.port, "restricted", "ok",
 		             "NAT2（受限锥形）：映射一致，同 IP 换端口可回连", NULL);
 		return 0;
 	}
 
 	pinhole_close();
 	close(fd_b);
-	print_result(1, host, port, ip1_str, pub_str, r1.mapped.port, "port-restricted", "ok",
+	print_result(1, server, server_port, ip1_str, pub_str, r1.mapped.port, "port-restricted", "ok",
 	             "NAT3（端口受限锥形）：映射一致，仅原 IP 与原端口可回连", NULL);
 	return 0;
 }
