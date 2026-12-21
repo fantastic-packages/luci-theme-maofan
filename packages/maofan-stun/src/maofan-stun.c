@@ -2,9 +2,8 @@
  * maofan-stun: Minimal static RFC 5780 / RFC 3489 STUN NAT detector for OpenWrt.
  * Zero external runtime dependencies, ~25 KB when statically linked with musl.
  *
- * Uses separate UDP sockets for Mapping (Socket A) and Filtering (Socket B)
- * per RFC 5780 so probing OTHER-ADDRESS never punches a pinhole that would
- * falsely classify Port-Restricted NAT (NAT3) as Full-Cone NAT (NAT1).
+ * Uses one UDP socket for both Mapping and Filtering tests. Filtering runs
+ * first so probing OTHER-ADDRESS cannot affect the filtering classification.
  */
 
 #define _GNU_SOURCE
@@ -412,9 +411,17 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 
 			uint32_t fip = from.sin_addr.s_addr;
 			uint16_t fport = ntohs(from.sin_port);
-			if (match_mode == 0 && (fip != expect_ip || fport != expect_port)) continue;
-			if (match_mode == 1 && (fip == expect_ip || fport == expect_port)) continue;
-			if (match_mode == 2 && (fip != expect_ip || fport == expect_port)) continue;
+			switch(match_mode) {
+				case 0:
+					if (fip != expect_ip || fport != expect_port) continue;
+					break;
+				case 1:
+					if (fip == expect_ip || fport == expect_port) continue;
+					break;
+				case 2:
+					if (fip != expect_ip || fport == expect_port) continue;
+					break;
+			}
 
 			if (parse_stun_resp(rx, (size_t)n, tid, out))
 				return 1;
@@ -425,7 +432,7 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 
 static void print_result(int ok, const char *server, uint16_t port,
                          const char *resolved_ip, const char *public_ip, uint16_t public_port,
-                         const char *nat_type, const char *code,
+                         const char *map_type, const char *filter_type, const char *code,
                          const char *note, const char *error) {
 	printf("{\"ok\":%s,\"server\":", ok ? "true" : "false");
 	json_escape(server);
@@ -439,8 +446,10 @@ static void print_result(int ok, const char *server, uint16_t port,
 		json_escape(public_ip);
 		printf(",\"public_port\":%u", (unsigned)public_port);
 	}
-	printf(",\"type\":");
-	json_escape(nat_type);
+	printf(",\"map_type\":");
+	json_escape(map_type);
+	printf(",\"filter_type\":");
+	json_escape(filter_type);
 	if (code && code[0]) {
 		printf(",\"code\":");
 		json_escape(code);
@@ -531,50 +540,83 @@ int main(int argc, char **argv) {
 			break;
 	}
 
+	/* Resolve Server IPv4 Address */
 	uint32_t ip1 = 0;
 	if (!resolve_host(server, overwrite_ip, wan_ip, wan_dev, dns_list, dns_count, timeout_ms, &ip1)) {
-		print_result(0, server, server_port, NULL, NULL, 0, "unknown", "dns_failed",
+		print_result(0, server, server_port, NULL, NULL, 0, "unknown", "unknown", "dns_failed",
 		             "STUN 服务器无可用 IPv4 解析", "STUN 服务器无可用 IPv4 解析");
 		return 1;
 	}
 	char ip1_str[INET_ADDRSTRLEN];
 	inet_ntop(AF_INET, &ip1, ip1_str, sizeof(ip1_str));
 
-	/* Socket A: Mapping Behavior Test (RFC 5780 Test I + II) */
-	uint16_t local_port_a = 0;
-	int fd_a = create_bound_udp(wan_ip, wan_dev, &local_port_a);
-	if (fd_a < 0) {
-		print_result(0, server, server_port, ip1_str, NULL, 0, "unknown", "bind_failed",
+	/* Use one UDP socket for Binding Test and both Mapping and Filtering Behavior Tests. */
+	uint16_t bind_port = 0;
+	int fd = create_bound_udp(wan_ip, wan_dev, &bind_port);
+	if (fd < 0) {
+		print_result(0, server, server_port, ip1_str, NULL, 0, "unknown", "unknown", "bind_failed",
 		             "无法绑定 WAN 出口 UDP 套接字", "无法绑定 WAN 出口 UDP 套接字");
 		return 1;
 	}
 
-	stun_resp_t r1;
-	if (!stun_request(fd_a, ip1, server_port, 0, 0, ip1, server_port, timeout_ms, &r1)) {
-		close(fd_a);
-		print_result(0, server, server_port, ip1_str, NULL, 0, "unknown", "timeout",
+	/* Binding Test: => [MAPPED-ADDRESS, OTHER-ADDRESS] */
+	stun_resp_t result_bind;
+	if (!stun_request(fd, ip1, server_port, 0, 0, ip1, server_port, timeout_ms, &result_bind)) {
+		close(fd);
+		print_result(0, server, server_port, ip1_str, NULL, 0, "unknown", "unknown", "server_failed",
 		             "STUN 服务器无响应或返回不兼容", "STUN 服务器无响应或返回不兼容");
 		return 1;
 	}
 
 	char pub_str[INET_ADDRSTRLEN];
-	inet_ntop(AF_INET, &r1.mapped.ip, pub_str, sizeof(pub_str));
+	inet_ntop(AF_INET, &result_bind.mapped.ip, pub_str, sizeof(pub_str));
 
-	/* Direct public IP check */
-	struct in_addr wan_in;
-	if (wan_ip && wan_ip[0] && inet_pton(AF_INET, wan_ip, &wan_in) == 1 &&
-	    r1.mapped.ip == wan_in.s_addr && r1.mapped.port == local_port_a) {
-		close(fd_a);
-		print_result(1, server, server_port, ip1_str, pub_str, r1.mapped.port, "open", "ok",
-		             "本次 UDP 探测未观察到地址或端口转换", NULL);
+	/* OTHER-ADDRESS check */
+	if (!result_bind.other.valid || result_bind.other.ip == ip1 || result_bind.other.port == server_port) {
+		close(fd);
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "unknown", "unknown", "unsupported_server",
+		             "已获取公网 IPv4；服务器未返回完整探测所需的替代地址",
+		             "服务器未返回 OTHER-ADDRESS/CHANGED-ADDRESS");
 		return 0;
 	}
 
-	if (!r1.other.valid || r1.other.ip == ip1 || r1.other.port == server_port) {
-		close(fd_a);
-		print_result(0, server, server_port, ip1_str, pub_str, r1.mapped.port, "unknown", "no_other",
-		             "已获取公网 IPv4；服务器未返回完整探测所需的替代地址",
-		             "服务器未返回 OTHER-ADDRESS/CHANGED-ADDRESS");
+	/*
+	 * Run Filtering Behavior Tests before probing OTHER-ADDRESS. Both tests
+	 * send requests to the primary server, so they do not create a mapping
+	 * toward the alternate endpoint before the filtering behavior is tested.
+	 */
+	/* Filtering Behavior Test */
+	const char *filter_type;
+	const char *filter_note;
+	stun_resp_t result_filter;
+	/* CHANGE-REQUEST IP + Port (0x06) */
+	if (stun_request(fd, ip1, server_port, 0x06, 1, ip1, server_port, timeout_ms, &result_filter)) {
+		filter_type = "EndpointIndependent";
+		filter_note = "NAT1（全锥形）：映射一致，允许任意外部主机主动回连";
+	/* CHANGE-REQUEST Port (0x02) */
+	} else if (stun_request(fd, ip1, server_port, 0x02, 2, ip1, server_port, timeout_ms, &result_filter)) {
+		filter_type = "AddressDependent";
+		filter_note = "NAT2（受限锥形）：映射一致，同 IP 换端口可回连";
+	/* Address and Port Dependent OR Unsupported Server */
+	} else {
+		filter_type = "AddressAndPortDependent";
+		filter_note = "NAT3（端口受限锥形）：映射一致，仅原 IP 与原端口可回连";
+	}
+
+	/*
+	 * probe OTHER-ADDRESS after Filtering Tests are complete.
+	 */
+	/* Mapping Behavior Test */
+	const char *map_type;
+	const char *map_note;
+	stun_resp_t result_map;
+	struct in_addr wan_in;
+	/* Direct Mapping */
+	if (wan_ip && wan_ip[0] && inet_pton(AF_INET, wan_ip, &wan_in) == 1 &&
+	    result_bind.mapped.ip == wan_in.s_addr && result_bind.mapped.port == bind_port) {
+		close(fd);
+		print_result(1, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "Direct", filter_type, "ok",
+		             "本次 UDP 探测未观察到地址或端口转换", NULL);
 		return 0;
 	}
 
@@ -597,43 +639,6 @@ int main(int argc, char **argv) {
 		return 0;
 	}
 
-	/* Socket B: Fresh UDP port for Filtering Test (never touched OTHER-ADDRESS!) */
-	uint16_t local_port_b = 0;
-	int fd_b = create_bound_udp(wan_ip, wan_dev, &local_port_b);
-	if (fd_b < 0) {
-		print_result(0, server, server_port, ip1_str, pub_str, r1.mapped.port, "unknown", "bind_failed",
-		             "无法创建过滤行为探测套接字", "无法创建过滤行为探测套接字");
-		return 1;
-	}
-
-	/* Establish mapping strictly to (ip1, port) only */
-	stun_resp_t rb;
-	if (!stun_request(fd_b, ip1, server_port, 0, 0, ip1, server_port, timeout_ms, &rb)) {
-		close(fd_b);
-		print_result(0, server, server_port, ip1_str, pub_str, r1.mapped.port, "unknown", "timeout",
-		             "过滤探测握手失败", "过滤探测握手失败");
-		return 1;
-	}
-
-	/* Filtering Test 1: CHANGE-REQUEST IP + Port (0x06) -> NAT1 Full Cone */
-	stun_resp_t rc;
-	if (stun_request(fd_b, ip1, server_port, 0x06, 1, ip1, server_port, timeout_ms, &rc)) {
-		close(fd_b);
-		print_result(1, server, server_port, ip1_str, pub_str, r1.mapped.port, "full-cone", "ok",
-		             "NAT1（全锥形）：映射一致，允许任意外部主机主动回连", NULL);
-		return 0;
-	}
-
-	/* Filtering Test 2: CHANGE-REQUEST Port only (0x02) -> NAT2 Restricted vs NAT3 Port-Restricted */
-	if (stun_request(fd_b, ip1, server_port, 0x02, 2, ip1, server_port, timeout_ms, &rc)) {
-		close(fd_b);
-		print_result(1, server, server_port, ip1_str, pub_str, r1.mapped.port, "restricted", "ok",
-		             "NAT2（受限锥形）：映射一致，同 IP 换端口可回连", NULL);
-		return 0;
-	}
-
-	close(fd_b);
-	print_result(1, server, server_port, ip1_str, pub_str, r1.mapped.port, "port-restricted", "ok",
-	             "NAT3（端口受限锥形）：映射一致，仅原 IP 与原端口可回连", NULL);
+	close(fd);
 	return 0;
 }
