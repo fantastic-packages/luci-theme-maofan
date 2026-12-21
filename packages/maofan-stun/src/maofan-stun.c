@@ -119,7 +119,8 @@ static void json_escape(const char *s) {
 	putchar('"');
 }
 
-static int create_bound_udp(const char *wan_ip, const char *wan_dev, uint16_t *out_local_port) {
+static int create_bound_udp(const char *wan_ip, const char *wan_dev,
+                            uint16_t local_port, uint16_t *out_local_port) {
 	int fd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (fd < 0) return -1;
 
@@ -142,7 +143,7 @@ static int create_bound_udp(const char *wan_ip, const char *wan_dev, uint16_t *o
 	struct sockaddr_in local;
 	memset(&local, 0, sizeof(local));
 	local.sin_family = AF_INET;
-	local.sin_port = 0;
+	local.sin_port = htons(local_port);
 	if (wan_ip && wan_ip[0]) {
 		if (inet_pton(AF_INET, wan_ip, &local.sin_addr) != 1) {
 			close(fd);
@@ -187,7 +188,7 @@ static int query_dns_a_direct(const char *domain, const char *dns_ip,
 	if (inet_pton(AF_INET, dns_ip, &dest.sin_addr) != 1)
 		return 0;
 
-	int fd = create_bound_udp(wan_ip, wan_dev, NULL);
+	int fd = create_bound_udp(wan_ip, wan_dev, 0, NULL);
 	if (fd < 0) return 0;
 
 	uint8_t pkt[512];
@@ -473,6 +474,7 @@ static const char *maofan_stun_help(void) {
 		"Options:\n"
 		" -b <addr>            local WAN IPv4 address to bind UDP sockets\n"
 		" -i <interface>       network interface for WAN-bound UDP sockets\n"
+		" -l <port>            local UDP port for NAT tests (default: 0, automatic)\n"
 		" -a <addr>            override the STUN server IPv4 address\n"
 		" -d <addr>            DNS server IPv4 address (repeatable, max 4)\n"
 		"                       (default: 223.5.5.5, 119.29.29.29)\n"
@@ -493,6 +495,7 @@ int main(int argc, char **argv) {
 	uint16_t server_port = 3478;
 	const char *wan_ip = NULL;
 	const char *wan_dev = NULL;
+	uint16_t local_port = 0;
 	const char *overwrite_ip = NULL;
 	const char *dns_list[4];
 	int dns_count = 0;
@@ -504,10 +507,14 @@ int main(int argc, char **argv) {
 	};
 
 	int opt;
-	while ((opt = getopt_long(argc, argv, "b:i:a:d:t:VH", long_options, NULL)) != -1) {
+	while ((opt = getopt_long(argc, argv, "b:i:l:a:d:t:VH", long_options, NULL)) != -1) {
 		switch (opt) {
 			case 'b': wan_ip = optarg; break;
 			case 'i': wan_dev = optarg; break;
+			case 'l': {
+				local_port = (uint16_t)atoi(optarg);
+				break;
+			}
 			case 'a': overwrite_ip = optarg; break;
 			case 'd':
 				if (dns_count < 4) dns_list[dns_count++] = optarg;
@@ -552,7 +559,7 @@ int main(int argc, char **argv) {
 
 	/* Use one UDP socket for Binding Test and both Mapping and Filtering Behavior Tests. */
 	uint16_t bind_port = 0;
-	int fd = create_bound_udp(wan_ip, wan_dev, &bind_port);
+	int fd = create_bound_udp(wan_ip, wan_dev, local_port, &bind_port);
 	if (fd < 0) {
 		print_result(0, server, server_port, ip1_str, NULL, 0, "unknown", "unknown", "bind_failed",
 		             "无法绑定 WAN 出口 UDP 套接字", "无法绑定 WAN 出口 UDP 套接字");
