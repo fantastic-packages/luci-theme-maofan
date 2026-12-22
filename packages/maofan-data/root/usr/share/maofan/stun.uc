@@ -100,7 +100,7 @@ function query_doh_a(domain) {
 function run_native_stun(target_host, target_port, wan_ip, wan_dev, wan_status, forced_ip) {
 	if (!match(target_host, /^[A-Za-z0-9.-]{1,253}$/))
 		return null;
-		let args = [STUN_BIN, target_host, '' + target_port];
+		let args = [STUN_BIN];
 	if (is_ipv4_literal(wan_ip)) {
 		push(args, '-b');
 		push(args, wan_ip);
@@ -122,6 +122,9 @@ function run_native_stun(target_host, target_port, wan_ip, wan_dev, wan_status, 
 			}
 		}
 	}
+
+	push(args, target_host);
+	push(args, '' + target_port);
 
 	let cmd = '';
 	for (let i = 0; i < length(args); i++) {
