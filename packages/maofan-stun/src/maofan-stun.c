@@ -713,10 +713,13 @@ int main(int argc, char **argv) {
 			break;
 	}
 
+	mapping_behavior_t mapping_behavior = MAPPING_BEHAVIOR_UNKNOWN;
+	filtering_behavior_t filtering_behavior = FILTERING_BEHAVIOR_UNKNOWN;
+
 	/* Resolve Server IPv4 Address */
 	uint32_t ip1 = 0;
 	if (!resolve_host(server, overwrite_ip, wan_ip, wan_dev, dns_list, dns_count, timeout_ms, &ip1)) {
-		print_result(0, server, server_port, NULL, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "DnsFailed",
+		print_result(0, server, server_port, NULL, NULL, 0, mapping_behavior, filtering_behavior, "DnsFailed",
 		             "STUN 服务器无可用 IPv4 解析", "STUN 服务器无可用 IPv4 解析");
 		return 1;
 	}
@@ -727,7 +730,7 @@ int main(int argc, char **argv) {
 	uint16_t bind_port = 0;
 	int fd = create_bound_udp(wan_ip, wan_dev, local_port, &bind_port);
 	if (fd < 0) {
-		print_result(0, server, server_port, ip1_str, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "BindFailed",
+		print_result(0, server, server_port, ip1_str, NULL, 0, mapping_behavior, filtering_behavior, "BindFailed",
 		             "无法绑定 WAN 出口 UDP 套接字", "无法绑定 WAN 出口 UDP 套接字");
 		return 1;
 	}
@@ -738,10 +741,10 @@ int main(int argc, char **argv) {
 	if (status_bind != STUN_REQ_OK) {
 		close(fd);
 		if (status_bind != STUN_REQ_TIMEOUT) {
-			print_result(0, server, server_port, ip1_str, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "UnsupportedServer",
+			print_result(0, server, server_port, ip1_str, NULL, 0, mapping_behavior, filtering_behavior, "UnsupportedServer",
 			             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 		} else {
-			print_result(0, server, server_port, ip1_str, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "BindingFailed",
+			print_result(0, server, server_port, ip1_str, NULL, 0, mapping_behavior, filtering_behavior, "BindingFailed",
 			             "STUN 服务器无响应", "STUN 服务器无响应");
 		}
 		return 1;
@@ -750,10 +753,18 @@ int main(int argc, char **argv) {
 	char pub_str[INET_ADDRSTRLEN];
 	inet_ntop(AF_INET, &result_bind.mapped.ip, pub_str, sizeof(pub_str));
 
-	/* OTHER-ADDRESS check */
+	/* Detect a direct public socket address before requiring OTHER-ADDRESS. */
+	struct in_addr wan_in;
+	/* Direct Mapping */
+	if (wan_ip && wan_ip[0] && inet_pton(AF_INET, wan_ip, &wan_in) == 1 &&
+	    result_bind.mapped.ip == wan_in.s_addr && result_bind.mapped.port == bind_port) {
+		mapping_behavior = MAPPING_BEHAVIOR_DIRECT;
+	}
+
+	/* OTHER-ADDRESS is required for NAT mapping/filtering behavior tests. */
 	if (!result_bind.other.valid || result_bind.other.ip == ip1 || result_bind.other.port == server_port) {
 		close(fd);
-		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "UnsupportedServer",
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, mapping_behavior, filtering_behavior, "UnsupportedServer",
 		             "已获取公网 IPv4；服务器未返回完整探测所需的替代地址",
 		             "服务器未返回 OTHER-ADDRESS/CHANGED-ADDRESS");
 		return 0;
@@ -765,7 +776,6 @@ int main(int argc, char **argv) {
 	 * toward the alternate endpoint before the filtering behavior is tested.
 	 */
 	/* Filtering Behavior Test */
-	filtering_behavior_t filtering_behavior;
 	/* Filtering Test II: CHANGE-REQUEST IP + Port (0x06) */
 	stun_resp_t result_filter;
 	stun_request_status_t status_filter = stun_request(fd, ip1, server_port, 0x06, 0, result_bind.other.ip, result_bind.other.port, timeout_ms, &result_filter);
@@ -773,7 +783,7 @@ int main(int argc, char **argv) {
 		filtering_behavior = FILTERING_BEHAVIOR_ENDPOINT_INDEPENDENT;
 	} else if (status_filter != STUN_REQ_TIMEOUT) {
 		close(fd);
-		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, mapping_behavior, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
 		             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 		return 1;
 	} else {
@@ -784,7 +794,7 @@ int main(int argc, char **argv) {
 			filtering_behavior = FILTERING_BEHAVIOR_ADDRESS_DEPENDENT;
 		} else if (status_filter2 != STUN_REQ_TIMEOUT) {
 			close(fd);
-			print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
+			print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, mapping_behavior, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
 			             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 			return 1;
 		/* Address and Port Dependent OR Unsupported Server */
@@ -797,13 +807,7 @@ int main(int argc, char **argv) {
 	 * probe OTHER-ADDRESS after Filtering Tests are complete.
 	 */
 	/* Mapping Behavior Test */
-	mapping_behavior_t mapping_behavior;
-	struct in_addr wan_in;
-	/* Direct Mapping */
-	if (wan_ip && wan_ip[0] && inet_pton(AF_INET, wan_ip, &wan_in) == 1 &&
-	    result_bind.mapped.ip == wan_in.s_addr && result_bind.mapped.port == bind_port) {
-		mapping_behavior = MAPPING_BEHAVIOR_DIRECT;
-	} else {
+	if (mapping_behavior != MAPPING_BEHAVIOR_DIRECT) {
 		/* Mapping Test II: OTHER-ADDRESS, server_port */
 		stun_resp_t result_map;
 		stun_request_status_t status_map = stun_request(fd, result_bind.other.ip, server_port, 0, 0,
