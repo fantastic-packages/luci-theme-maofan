@@ -27,6 +27,7 @@
 
 #define MAOFAN_STUN_VER "1.3.1"
 #define STUN_MAX_REQUESTS 7
+#define STUN_RM 16
 #define STUN_MAGIC_COOKIE 0x2112A442u
 #define STUN_BINDING_REQ  0x0001u
 #define STUN_BINDING_RESP 0x0101u
@@ -87,6 +88,12 @@ typedef enum {
 	STUN_REQ_FROM_MISMATCH,
 	STUN_REQ_TIMEOUT
 } stun_request_status_t;
+
+static int64_t monotonic_ms(void) {
+	struct timespec ts;
+	if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0) return -1;
+	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 
 static uint16_t rd16(const uint8_t *p) {
 	return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
@@ -469,9 +476,22 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 		} while (sent < 0 && errno == EINTR);
 		if (sent != (ssize_t)request_len) return STUN_REQ_TIMEOUT;
 
+		/* The final request waits Rm times the initial RTO for its response. */
+		int wait_ms = attempt == STUN_MAX_REQUESTS - 1
+			? timeout_ms * STUN_RM
+			: timeout_ms * (1 << attempt);
+		int64_t now = monotonic_ms();
+		if (now < 0) return STUN_REQ_TIMEOUT;
+		int64_t deadline = now + wait_ms;
+
 		for (;;) {
+			now = monotonic_ms();
+			if (now < 0) return STUN_REQ_TIMEOUT;
+			int64_t remaining = deadline - now;
+			if (remaining <= 0) break;
+
 			struct pollfd pfd = { .fd = fd, .events = POLLIN };
-			int pr = poll(&pfd, 1, timeout_ms);
+			int pr = poll(&pfd, 1, (int)remaining);
 			if (pr < 0) {
 				if (errno == EINTR) continue;
 				break;
