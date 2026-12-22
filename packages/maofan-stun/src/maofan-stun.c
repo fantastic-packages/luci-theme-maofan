@@ -1,5 +1,5 @@
 /*
- * maofan-stun: Minimal static RFC 5780 / RFC 3489 STUN NAT detector for OpenWrt.
+ * maofan-stun: Minimal static RFC 5780 STUN NAT detector for OpenWrt.
  * Zero external runtime dependencies, ~25 KB when statically linked with musl.
  *
  * Uses one UDP socket for both Mapping and Filtering tests. Filtering runs
@@ -33,6 +33,7 @@
 #define ATTR_CHANGE_REQ   0x0003u
 #define ATTR_CHANGED_ADDR 0x0005u
 #define ATTR_XOR_MAPPED   0x0020u
+#define ATTR_RESPONSE_ORIGIN 0x802Bu
 #define ATTR_OTHER_ADDR   0x802Cu
 
 typedef struct {
@@ -44,6 +45,7 @@ typedef struct {
 typedef struct {
 	addr4_t mapped;
 	addr4_t other;
+	addr4_t response_origin;
 } stun_resp_t;
 
 typedef enum {
@@ -381,6 +383,9 @@ static int parse_addr_attr(const uint8_t *v, uint16_t len, int is_xor, addr4_t *
 	return 1;
 }
 
+/* RFC 8489: unknown comprehension-required attributes are rejected; optional ones are ignored. */
+/* NOTE: Error Responses (including 420) are not decoded; they currently count as invalid responses. */
+/* NOTE: XOR-MAPPED-ADDRESS is not yet mandatory-validated; legacy MAPPED-ADDRESS fallback is retained. */
 static int parse_stun_resp(const uint8_t *buf, size_t len, const uint8_t tid[12], stun_resp_t *out) {
 	memset(out, 0, sizeof(*out));
 	if (len < 20) return 0;
@@ -389,13 +394,14 @@ static int parse_stun_resp(const uint8_t *buf, size_t len, const uint8_t tid[12]
 	if (memcmp(buf + 8, tid, 12) != 0) return 0;
 	size_t msg_len = rd16(buf + 2);
 	size_t end = 20 + msg_len;
-	if (end > len) return 0;
+	if ((msg_len & 3) || end != len) return 0;
 
 	for (size_t i = 20; i + 4 <= end;) {
 		uint16_t t = rd16(buf + i);
 		uint16_t n = rd16(buf + i + 2);
 		i += 4;
-		if (i + n > end) return 0;
+		size_t padded = ((size_t)n + 3) & ~(size_t)3;
+		if (i + padded > end) return 0;
 		addr4_t a;
 		memset(&a, 0, sizeof(a));
 		if (t == ATTR_XOR_MAPPED) {
@@ -404,8 +410,11 @@ static int parse_stun_resp(const uint8_t *buf, size_t len, const uint8_t tid[12]
 			if (parse_addr_attr(buf + i, n, 0, &a)) out->mapped = a;
 		} else if (t == ATTR_OTHER_ADDR || t == ATTR_CHANGED_ADDR) {
 			if (parse_addr_attr(buf + i, n, 0, &a)) out->other = a;
+		} else if (t == ATTR_RESPONSE_ORIGIN) {
+			if (!parse_addr_attr(buf + i, n, 0, &a)) return 0;
+			out->response_origin = a;
 		}
-		i += n + ((4 - (n % 4)) % 4);
+		i += padded;
 	}
 	return out->mapped.valid;
 }
@@ -416,6 +425,7 @@ static int parse_stun_resp(const uint8_t *buf, size_t len, const uint8_t tid[12]
  *   1: changed IP & port (from_ip != expect_ip && from_port != expect_port)
  *   2: same IP, different port (from_ip == expect_ip && from_port != expect_port)
  */
+/* NOTE: local poll/recv errors are still collapsed into timeout/invalid-response outcomes. */
 static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
                         uint8_t change_flags, int match_mode,
                         uint32_t expect_ip, uint16_t expect_port,
@@ -449,7 +459,8 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 
 	uint8_t rx[2048];
 	for (int attempt = 0; attempt < 2; attempt++) {
-		(void)sendto(fd, pkt, 20 + attr_len, 0, (struct sockaddr *)&dest, sizeof(dest));
+		if (sendto(fd, pkt, 20 + attr_len, 0, (struct sockaddr *)&dest, sizeof(dest)) < 0)
+			return STUN_REQ_TIMEOUT;
 		for (int k = 0; k < 4; k++) {
 			struct pollfd pfd = { .fd = fd, .events = POLLIN };
 			int pr = poll(&pfd, 1, timeout_ms);
@@ -483,10 +494,11 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 			}
 			from_unexpected = 0;
 
-			if (parse_stun_resp(rx, (size_t)n, tid, out)) {
-				parse_failed = 0;
+			if (parse_stun_resp(rx, (size_t)n, tid, out) &&
+			    (!out->response_origin.valid ||
+			     (out->response_origin.ip == fip &&
+			      out->response_origin.port == fport)))
 				return STUN_REQ_OK;
-			}
 
 			parse_failed = 1;
 		}
@@ -874,8 +886,8 @@ int main(int argc, char **argv) {
 			print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, mapping_behavior, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
 			             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 			return 1;
-		/* Address and Port Dependent OR Unsupported Server */
 		} else {
+			/* A timeout cannot distinguish restrictive filtering from a server that ignores CHANGE-REQUEST. */
 			filtering_behavior = FILTERING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT;
 		}
 	}
