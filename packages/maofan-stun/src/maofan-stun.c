@@ -45,6 +45,38 @@ typedef struct {
 } stun_resp_t;
 
 typedef enum {
+	// The mapping behavior is unknown or has not been determined.
+	MAPPING_BEHAVIOR_UNKNOWN,
+	// The STUN server does not support the required features for the mapping test.
+	MAPPING_BEHAVIOR_UNSUPPORTED_SERVER,
+	// No NAT is present; the client has a direct public address.
+	MAPPING_BEHAVIOR_DIRECT,
+	// Endpoint-Independent Mapping: the NAT reuses the same mapped address for all destinations.
+	MAPPING_BEHAVIOR_ENDPOINT_INDEPENDENT,
+	// Address-Dependent Mapping: the NAT assigns a different mapped address for each distinct destination address.
+	MAPPING_BEHAVIOR_ADDRESS_DEPENDENT,
+	// Address and Port-Dependent Mapping: the NAT assigns a different mapped address for each distinct destination address and port.
+	MAPPING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT,
+	// The mapping behavior test failed.
+	MAPPING_BEHAVIOR_FAIL
+} mapping_behavior_t;
+
+typedef enum {
+	// The filtering behavior is unknown or has not been determined.
+	FILTERING_BEHAVIOR_UNKNOWN,
+	// The STUN server does not support the required features for the filtering test.
+	FILTERING_BEHAVIOR_UNSUPPORTED_SERVER,
+	// Endpoint-Independent Filtering: the NAT allows packets from any source address and port.
+	FILTERING_BEHAVIOR_ENDPOINT_INDEPENDENT,
+	// Address-Dependent Filtering: the NAT only allows packets from the same source address the endpoint previously sent to.
+	FILTERING_BEHAVIOR_ADDRESS_DEPENDENT,
+	// Address and Port-Dependent Filtering: the NAT only allows packets from the same source address and port the endpoint previously sent to.
+	FILTERING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT,
+	// Filtering test applies only to UDP.
+	FILTERING_BEHAVIOR_NONE
+} filtering_behavior_t;
+
+typedef enum {
 	STUN_REQ_OK,
 	STUN_REQ_PARSE_FAILED,
 	STUN_REQ_FROM_MISMATCH,
@@ -462,8 +494,33 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 	return STUN_REQ_TIMEOUT;
 }
 
-static void make_nat_note(const char *map_type, const char *filter_type,
-                          char *out, size_t out_sz) {
+static const char *mapping_behavior_name(mapping_behavior_t behavior) {
+	switch (behavior) {
+	case MAPPING_BEHAVIOR_UNSUPPORTED_SERVER: return "UnsupportedServer";
+	case MAPPING_BEHAVIOR_DIRECT: return "Direct";
+	case MAPPING_BEHAVIOR_ENDPOINT_INDEPENDENT: return "EndpointIndependent";
+	case MAPPING_BEHAVIOR_ADDRESS_DEPENDENT: return "AddressDependent";
+	case MAPPING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT: return "AddressAndPortDependent";
+	case MAPPING_BEHAVIOR_FAIL: return "Fail";
+	case MAPPING_BEHAVIOR_UNKNOWN:
+	default: return "Unknown";
+	}
+}
+
+static const char *filtering_behavior_name(filtering_behavior_t behavior) {
+	switch (behavior) {
+	case FILTERING_BEHAVIOR_UNSUPPORTED_SERVER: return "UnsupportedServer";
+	case FILTERING_BEHAVIOR_ENDPOINT_INDEPENDENT: return "EndpointIndependent";
+	case FILTERING_BEHAVIOR_ADDRESS_DEPENDENT: return "AddressDependent";
+	case FILTERING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT: return "AddressAndPortDependent";
+	case FILTERING_BEHAVIOR_NONE: return "None";
+	case FILTERING_BEHAVIOR_UNKNOWN:
+	default: return "Unknown";
+	}
+}
+
+static void make_nat_note(mapping_behavior_t mapping, filtering_behavior_t filtering,
+                            char *out, size_t out_sz) {
 	static const char *const nat_names[3][3] = {
 		{ "NAT1（全锥形）", "NAT2（受限锥形）", "NAT3（端口受限锥形）" },
 		{ "NAT4", "NAT5", "NAT6" },
@@ -475,51 +532,63 @@ static void make_nat_note(const char *map_type, const char *filter_type,
 	if (!out || !out_sz) return;
 	out[0] = '\0';
 
-	if (!map_type) map_type = "Unknown";
-	if (!filter_type) filter_type = "Unknown";
-
-	if (!strcmp(map_type, "EndpointIndependent")) {
+	switch (mapping) {
+	case MAPPING_BEHAVIOR_ENDPOINT_INDEPENDENT:
 		map_index = 0;
 		map_note = "映射与目的 IP 地址及端口无关";
-	} else if (!strcmp(map_type, "AddressDependent")) {
+		break;
+	case MAPPING_BEHAVIOR_ADDRESS_DEPENDENT:
 		map_index = 1;
 		map_note = "映射取决于目的 IP 地址";
-	} else if (!strcmp(map_type, "AddressAndPortDependent")) {
+		break;
+	case MAPPING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT:
 		map_index = 2;
 		map_note = "映射取决于目的 IP 地址及端口";
-	} else if (!strcmp(map_type, "UnsupportedServer")) {
+		break;
+	case MAPPING_BEHAVIOR_UNSUPPORTED_SERVER:
 		map_note = "服务器不支持映射行为测试";
-	} else if (!strcmp(map_type, "Fail")) {
+		break;
+	case MAPPING_BEHAVIOR_FAIL:
 		map_note = "映射行为测试失败";
-	} else {
+		break;
+	case MAPPING_BEHAVIOR_DIRECT:
+		map_note = "本次 UDP 探测未观察到地址或端口转换";
+		break;
+	case MAPPING_BEHAVIOR_UNKNOWN:
+	default:
 		map_note = "映射行为未知";
+		break;
 	}
 
-	if (!strcmp(filter_type, "EndpointIndependent")) {
+	switch (filtering) {
+	case FILTERING_BEHAVIOR_ENDPOINT_INDEPENDENT:
 		filter_index = 0;
 		filter_note = "允许来自任意 IP 地址和端口的数据包";
-	} else if (!strcmp(filter_type, "AddressDependent")) {
+		break;
+	case FILTERING_BEHAVIOR_ADDRESS_DEPENDENT:
 		filter_index = 1;
 		filter_note = "仅允许来自此前通信过的目的 IP 地址的数据包";
-	} else if (!strcmp(filter_type, "AddressAndPortDependent")) {
+		break;
+	case FILTERING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT:
 		filter_index = 2;
 		filter_note = "仅允许来自此前通信过的目的 IP 地址及端口的数据包";
-	} else if (!strcmp(filter_type, "UnsupportedServer")) {
+		break;
+	case FILTERING_BEHAVIOR_UNSUPPORTED_SERVER:
 		filter_note = "服务器不支持过滤行为测试";
-	} else if (!strcmp(filter_type, "None")) {
+		break;
+	case FILTERING_BEHAVIOR_NONE:
 		filter_note = "过滤行为测试不适用（仅适用于 UDP）";
-	} else {
+		break;
+	case FILTERING_BEHAVIOR_UNKNOWN:
+	default:
 		filter_note = "过滤行为未知";
+		break;
 	}
 
-	/* A direct public address is not a NAT behavior type. */
-	if (!strcmp(map_type, "Direct")) {
-		snprintf(out, out_sz, "Direct（无 NAT）：本次 UDP 探测未观察到地址或端口转换；过滤行为：%s",
-		         filter_note);
-		return;
-	}
-
-	if (map_index >= 0 && filter_index >= 0) {
+	if (mapping == MAPPING_BEHAVIOR_DIRECT) {
+		snprintf(out, out_sz, "Direct（无 NAT）：%s；过滤行为：%s",
+		         map_note, filter_note);
+	} else if (map_index >= 0 && filter_index >= 0) {
 		snprintf(out, out_sz, "%s：%s；%s",
 		         nat_names[map_index][filter_index], map_note, filter_note);
 	} else {
@@ -530,7 +599,7 @@ static void make_nat_note(const char *map_type, const char *filter_type,
 
 static void print_result(int ok, const char *server, uint16_t port,
                          const char *resolved_ip, const char *public_ip, uint16_t public_port,
-                         const char *map_type, const char *filter_type, const char *code,
+                         mapping_behavior_t mapping, filtering_behavior_t filtering, const char *code,
                          const char *note, const char *error) {
 	printf("{\"ok\":%s,\"server\":", ok ? "true" : "false");
 	json_escape(server);
@@ -544,10 +613,10 @@ static void print_result(int ok, const char *server, uint16_t port,
 		json_escape(public_ip);
 		printf(",\"public_port\":%u", (unsigned)public_port);
 	}
-	printf(",\"map_type\":");
-	json_escape(map_type);
-	printf(",\"filter_type\":");
-	json_escape(filter_type);
+	printf(",\"mapping_behavior\":");
+	json_escape(mapping_behavior_name(mapping));
+	printf(",\"filtering_behavior\":");
+	json_escape(filtering_behavior_name(filtering));
 	if (code && code[0]) {
 		printf(",\"code\":");
 		json_escape(code);
@@ -647,7 +716,7 @@ int main(int argc, char **argv) {
 	/* Resolve Server IPv4 Address */
 	uint32_t ip1 = 0;
 	if (!resolve_host(server, overwrite_ip, wan_ip, wan_dev, dns_list, dns_count, timeout_ms, &ip1)) {
-		print_result(0, server, server_port, NULL, NULL, 0, "Unknown", "Unknown", "DnsFailed",
+		print_result(0, server, server_port, NULL, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "DnsFailed",
 		             "STUN 服务器无可用 IPv4 解析", "STUN 服务器无可用 IPv4 解析");
 		return 1;
 	}
@@ -658,7 +727,7 @@ int main(int argc, char **argv) {
 	uint16_t bind_port = 0;
 	int fd = create_bound_udp(wan_ip, wan_dev, local_port, &bind_port);
 	if (fd < 0) {
-		print_result(0, server, server_port, ip1_str, NULL, 0, "Unknown", "Unknown", "BindFailed",
+		print_result(0, server, server_port, ip1_str, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "BindFailed",
 		             "无法绑定 WAN 出口 UDP 套接字", "无法绑定 WAN 出口 UDP 套接字");
 		return 1;
 	}
@@ -669,10 +738,10 @@ int main(int argc, char **argv) {
 	if (status_bind != STUN_REQ_OK) {
 		close(fd);
 		if (status_bind != STUN_REQ_TIMEOUT) {
-			print_result(0, server, server_port, ip1_str, NULL, 0, "Unknown", "Unknown", "UnsupportedServer",
+			print_result(0, server, server_port, ip1_str, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "UnsupportedServer",
 			             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 		} else {
-			print_result(0, server, server_port, ip1_str, NULL, 0, "Unknown", "Unknown", "BindingFailed",
+			print_result(0, server, server_port, ip1_str, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "BindingFailed",
 			             "STUN 服务器无响应", "STUN 服务器无响应");
 		}
 		return 1;
@@ -684,7 +753,7 @@ int main(int argc, char **argv) {
 	/* OTHER-ADDRESS check */
 	if (!result_bind.other.valid || result_bind.other.ip == ip1 || result_bind.other.port == server_port) {
 		close(fd);
-		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "Unknown", "Unknown", "UnsupportedServer",
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "UnsupportedServer",
 		             "已获取公网 IPv4；服务器未返回完整探测所需的替代地址",
 		             "服务器未返回 OTHER-ADDRESS/CHANGED-ADDRESS");
 		return 0;
@@ -696,15 +765,15 @@ int main(int argc, char **argv) {
 	 * toward the alternate endpoint before the filtering behavior is tested.
 	 */
 	/* Filtering Behavior Test */
-	const char *filter_type;
+	filtering_behavior_t filter_type;
 	stun_resp_t result_filter;
 	stun_request_status_t status_filter = stun_request(fd, ip1, server_port, 0x06, 0, result_bind.other.ip, result_bind.other.port, timeout_ms, &result_filter);
 	/* CHANGE-REQUEST IP + Port (0x06) */
 	if (status_filter == STUN_REQ_OK) {
-		filter_type = "EndpointIndependent";
+		filter_type = FILTERING_BEHAVIOR_ENDPOINT_INDEPENDENT;
 	} else if (status_filter != STUN_REQ_TIMEOUT) {
 		close(fd);
-		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "Unknown", "UnsupportedServer", "UnsupportedServer",
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
 		             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 		return 1;
 	/* CHANGE-REQUEST Port (0x02) */
@@ -712,15 +781,15 @@ int main(int argc, char **argv) {
 		stun_resp_t result_filter2;
 		stun_request_status_t status_filter2 = stun_request(fd, ip1, server_port, 0x02, 0, ip1, result_bind.other.port, timeout_ms, &result_filter2);
 		if (status_filter2 == STUN_REQ_OK) {
-			filter_type = "AddressDependent";
+			filter_type = FILTERING_BEHAVIOR_ADDRESS_DEPENDENT;
 		} else if (status_filter2 != STUN_REQ_TIMEOUT) {
 			close(fd);
-			print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "Unknown", "UnsupportedServer", "UnsupportedServer",
+			print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
 			             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 			return 1;
 		/* Address and Port Dependent OR Unsupported Server */
 		} else {
-			filter_type = "AddressAndPortDependent";
+			filter_type = FILTERING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT;
 		}
 	}
 
@@ -728,12 +797,12 @@ int main(int argc, char **argv) {
 	 * probe OTHER-ADDRESS after Filtering Tests are complete.
 	 */
 	/* Mapping Behavior Test */
-	const char *map_type;
+	mapping_behavior_t map_type;
 	struct in_addr wan_in;
 	/* Direct Mapping */
 	if (wan_ip && wan_ip[0] && inet_pton(AF_INET, wan_ip, &wan_in) == 1 &&
 	    result_bind.mapped.ip == wan_in.s_addr && result_bind.mapped.port == bind_port) {
-		map_type = "Direct";
+		map_type = MAPPING_BEHAVIOR_DIRECT;
 	} else {
 		/* Mapping Test II: OTHER-ADDRESS, server_port */
 		stun_resp_t result_map;
@@ -743,18 +812,18 @@ int main(int argc, char **argv) {
 			close(fd);
 			if (status_map != STUN_REQ_TIMEOUT) {
 				print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
-				             "UnsupportedServer", filter_type, "UnsupportedServer",
+				             MAPPING_BEHAVIOR_UNSUPPORTED_SERVER, filter_type, "UnsupportedServer",
 				             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 			} else {
 				print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
-					         "Fail", filter_type, "BindingFailed",
+					         MAPPING_BEHAVIOR_FAIL, filter_type, "BindingFailed",
 				             "STUN 备用地址无响应", "STUN 备用地址无响应");
 			}
 			return 1;
 		/* Endpoint-Independent Mapping */
 		} else if (result_map.mapped.ip == result_bind.mapped.ip &&
 		           result_map.mapped.port == result_bind.mapped.port) {
-			map_type = "EndpointIndependent";
+			map_type = MAPPING_BEHAVIOR_ENDPOINT_INDEPENDENT;
 		} else {
 			/* Mapping Test III: OTHER-ADDRESS */
 			stun_resp_t result_map2;
@@ -764,21 +833,21 @@ int main(int argc, char **argv) {
 				close(fd);
 				if (status_map2 != STUN_REQ_TIMEOUT) {
 					print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
-					             "UnsupportedServer", filter_type, "UnsupportedServer",
+					             MAPPING_BEHAVIOR_UNSUPPORTED_SERVER, filter_type, "UnsupportedServer",
 					             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 				} else {
 					print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
-						         "Fail", filter_type, "BindingFailed",
+						         MAPPING_BEHAVIOR_FAIL, filter_type, "BindingFailed",
 					             "STUN 备用地址无响应", "STUN 备用地址无响应");
 				}
 				return 1;
 			/* Address-Dependent Mapping */
 			} else if (result_map2.mapped.ip == result_map.mapped.ip &&
 			           result_map2.mapped.port == result_map.mapped.port) {
-				map_type = "AddressDependent";
+				map_type = MAPPING_BEHAVIOR_ADDRESS_DEPENDENT;
 			/* Address and Port-Dependent Mapping */
 			} else {
-				map_type = "AddressAndPortDependent";
+				map_type = MAPPING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT;
 			}
 		}
 	}
