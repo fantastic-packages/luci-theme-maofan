@@ -44,6 +44,13 @@ typedef struct {
 	addr4_t other;
 } stun_resp_t;
 
+typedef enum {
+	STUN_REQ_OK,
+	STUN_REQ_PARSE_FAILED,
+	STUN_REQ_FROM_MISMATCH,
+	STUN_REQ_TIMEOUT
+} stun_request_status_t;
+
 static uint16_t rd16(const uint8_t *p) {
 	return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
 }
@@ -398,6 +405,9 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 	dest.sin_addr.s_addr = dest_ip;
 	dest.sin_port = htons(dest_port);
 
+	int from_unexpected = 0;
+	int parse_failed = 0;
+
 	uint8_t rx[2048];
 	for (int attempt = 0; attempt < 2; attempt++) {
 		(void)sendto(fd, pkt, 20 + attr_len, 0, (struct sockaddr *)&dest, sizeof(dest));
@@ -414,21 +424,42 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 			uint16_t fport = ntohs(from.sin_port);
 			switch(match_mode) {
 				case 0:
-					if (fip != expect_ip || fport != expect_port) continue;
+					if (fip != expect_ip || fport != expect_port) {
+						from_unexpected = 1;
+						continue;
+					}
 					break;
 				case 1:
-					if (fip == expect_ip || fport == expect_port) continue;
+					if (fip == expect_ip || fport == expect_port) {
+						from_unexpected = 1;
+						continue;
+					}
 					break;
 				case 2:
-					if (fip != expect_ip || fport == expect_port) continue;
+					if (fip != expect_ip || fport == expect_port) {
+						from_unexpected = 1;
+						continue;
+					}
 					break;
 			}
+			from_unexpected = 0;
 
-			if (parse_stun_resp(rx, (size_t)n, tid, out))
-				return 1;
+			if (parse_stun_resp(rx, (size_t)n, tid, out)) {
+				parse_failed = 0;
+				return STUN_REQ_OK;
+			}
+
+			parse_failed = 1;
 		}
 	}
-	return 0;
+
+	if (parse_failed)
+		return STUN_REQ_PARSE_FAILED;
+
+	if (from_unexpected)
+		return STUN_REQ_FROM_MISMATCH;
+
+	return STUN_REQ_TIMEOUT;
 }
 
 static void make_nat_note(const char *map_type, const char *filter_type,
@@ -634,10 +665,16 @@ int main(int argc, char **argv) {
 
 	/* Binding Test: => [MAPPED-ADDRESS, OTHER-ADDRESS] */
 	stun_resp_t result_bind;
-	if (!stun_request(fd, ip1, server_port, 0, 0, ip1, server_port, timeout_ms, &result_bind)) {
+	stun_request_status_t status_bind = stun_request(fd, ip1, server_port, 0, 0, ip1, server_port, timeout_ms, &result_bind);
+	if (status_bind != STUN_REQ_OK) {
 		close(fd);
-		print_result(0, server, server_port, ip1_str, NULL, 0, "Unknown", "Unknown", "ServerFailed",
-		             "STUN 服务器无响应或返回不兼容", "STUN 服务器无响应或返回不兼容");
+		if (status_bind != STUN_REQ_TIMEOUT) {
+			print_result(0, server, server_port, ip1_str, NULL, 0, "Unknown", "Unknown", "UnsupportedServer",
+			             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
+		} else {
+			print_result(0, server, server_port, ip1_str, NULL, 0, "Unknown", "Unknown", "BindingFailed",
+			             "STUN 服务器无响应", "STUN 服务器无响应");
+		}
 		return 1;
 	}
 
@@ -647,7 +684,7 @@ int main(int argc, char **argv) {
 	/* OTHER-ADDRESS check */
 	if (!result_bind.other.valid || result_bind.other.ip == ip1 || result_bind.other.port == server_port) {
 		close(fd);
-		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "Unknown", "Unknown", "unsupported_server",
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "Unknown", "Unknown", "UnsupportedServer",
 		             "已获取公网 IPv4；服务器未返回完整探测所需的替代地址",
 		             "服务器未返回 OTHER-ADDRESS/CHANGED-ADDRESS");
 		return 0;
@@ -661,15 +698,30 @@ int main(int argc, char **argv) {
 	/* Filtering Behavior Test */
 	const char *filter_type;
 	stun_resp_t result_filter;
+	stun_request_status_t status_filter = stun_request(fd, ip1, server_port, 0x06, 0, result_bind.other.ip, result_bind.other.port, timeout_ms, &result_filter);
 	/* CHANGE-REQUEST IP + Port (0x06) */
-	if (stun_request(fd, ip1, server_port, 0x06, 1, ip1, server_port, timeout_ms, &result_filter)) {
+	if (status_filter == STUN_REQ_OK) {
 		filter_type = "EndpointIndependent";
+	} else if (status_filter != STUN_REQ_TIMEOUT) {
+		close(fd);
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "Unknown", "UnsupportedServer", "UnsupportedServer",
+		             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
+		return 1;
 	/* CHANGE-REQUEST Port (0x02) */
-	} else if (stun_request(fd, ip1, server_port, 0x02, 2, ip1, server_port, timeout_ms, &result_filter)) {
-		filter_type = "AddressDependent";
-	/* Address and Port Dependent OR Unsupported Server */
 	} else {
-		filter_type = "AddressAndPortDependent";
+		stun_resp_t result_filter2;
+		stun_request_status_t status_filter2 = stun_request(fd, ip1, server_port, 0x02, 0, ip1, result_bind.other.port, timeout_ms, &result_filter2);
+		if (status_filter2 == STUN_REQ_OK) {
+			filter_type = "AddressDependent";
+		} else if (status_filter2 != STUN_REQ_TIMEOUT) {
+			close(fd);
+			print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, "Unknown", "UnsupportedServer", "UnsupportedServer",
+			             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
+			return 1;
+		/* Address and Port Dependent OR Unsupported Server */
+		} else {
+			filter_type = "AddressAndPortDependent";
+		}
 	}
 
 	/*
@@ -677,43 +729,57 @@ int main(int argc, char **argv) {
 	 */
 	/* Mapping Behavior Test */
 	const char *map_type;
-	stun_resp_t result_map;
 	struct in_addr wan_in;
 	/* Direct Mapping */
 	if (wan_ip && wan_ip[0] && inet_pton(AF_INET, wan_ip, &wan_in) == 1 &&
 	    result_bind.mapped.ip == wan_in.s_addr && result_bind.mapped.port == bind_port) {
 		map_type = "Direct";
-	/* Mapping Test II: OTHER-ADDRESS, server_port */
-	} else if (!stun_request(fd, result_bind.other.ip, server_port, 0, 0,
-	                         result_bind.other.ip, server_port, timeout_ms, &result_map)) {
-		close(fd);
-		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
-		             "Unknown", filter_type, "server_failed",
-		             "已获取公网 IPv4；服务器备用地址无响应，无法完成 NAT 细分",
-		             "STUN 备用地址无响应");
-		return 1;
-	/* Endpoint-Independent Mapping */
-	} else if (result_map.mapped.ip == result_bind.mapped.ip &&
-	           result_map.mapped.port == result_bind.mapped.port) {
-		map_type = "EndpointIndependent";
 	} else {
-		/* Mapping Test III: OTHER-ADDRESS */
-		stun_resp_t result_map2;
-		if (!stun_request(fd, result_bind.other.ip, result_bind.other.port, 0, 0,
-		                  result_bind.other.ip, result_bind.other.port, timeout_ms, &result_map2)) {
+		/* Mapping Test II: OTHER-ADDRESS, server_port */
+		stun_resp_t result_map;
+		stun_request_status_t status_map = stun_request(fd, result_bind.other.ip, server_port, 0, 0,
+		                                                result_bind.other.ip, server_port, timeout_ms, &result_map);
+		if (status_map != STUN_REQ_OK) {
 			close(fd);
-			print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
-			             "Unknown", filter_type, "server_failed",
-			             "已获取公网 IPv4；服务器备用地址无响应，无法完成 NAT 细分",
-			             "STUN 备用地址无响应");
+			if (status_map != STUN_REQ_TIMEOUT) {
+				print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+				             "UnsupportedServer", filter_type, "UnsupportedServer",
+				             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
+			} else {
+				print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+					         "Fail", filter_type, "BindingFailed",
+				             "STUN 备用地址无响应", "STUN 备用地址无响应");
+			}
 			return 1;
-		/* Address-Dependent Mapping */
-		} else if (result_map2.mapped.ip == result_map.mapped.ip &&
-		           result_map2.mapped.port == result_map.mapped.port) {
-			map_type = "AddressDependent";
-		/* Address and Port-Dependent Mapping */
+		/* Endpoint-Independent Mapping */
+		} else if (result_map.mapped.ip == result_bind.mapped.ip &&
+		           result_map.mapped.port == result_bind.mapped.port) {
+			map_type = "EndpointIndependent";
 		} else {
-			map_type = "AddressAndPortDependent";
+			/* Mapping Test III: OTHER-ADDRESS */
+			stun_resp_t result_map2;
+			stun_request_status_t status_map2 = stun_request(fd, result_bind.other.ip, result_bind.other.port, 0, 0,
+			                                                 result_bind.other.ip, result_bind.other.port, timeout_ms, &result_map2);
+			if (status_map2 != STUN_REQ_OK) {
+				close(fd);
+				if (status_map2 != STUN_REQ_TIMEOUT) {
+					print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+					             "UnsupportedServer", filter_type, "UnsupportedServer",
+					             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
+				} else {
+					print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+						         "Fail", filter_type, "BindingFailed",
+					             "STUN 备用地址无响应", "STUN 备用地址无响应");
+				}
+				return 1;
+			/* Address-Dependent Mapping */
+			} else if (result_map2.mapped.ip == result_map.mapped.ip &&
+			           result_map2.mapped.port == result_map.mapped.port) {
+				map_type = "AddressDependent";
+			/* Address and Port-Dependent Mapping */
+			} else {
+				map_type = "AddressAndPortDependent";
+			}
 		}
 	}
 
