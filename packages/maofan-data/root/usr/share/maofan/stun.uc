@@ -161,6 +161,17 @@ function probe_via_binary(target_host, target_port, wan_ip, wan_dev, wan_status)
 	return r;
 }
 
+function legacy_nat_type(mapping, filtering) {
+	if (mapping != 'EndpointIndependent')
+		return mapping == 'Unknown' ? 'unknown' : 'symmetric';
+	switch (filtering) {
+	case 'EndpointIndependent': return 'full-cone';
+	case 'AddressDependent': return 'restricted';
+	case 'AddressAndPortDependent': return 'port-restricted';
+	default: return 'unknown';
+	}
+}
+
 function probe_single_wan(w, candidates, has_bin, prev_entry) {
 	let wan_status = w?.status ?? {};
 	let res = {
@@ -200,7 +211,7 @@ function probe_single_wan(w, candidates, has_bin, prev_entry) {
 				res.public_port = r.public_port;
 				res.mapping_behavior = r.mapping_behavior;
 				res.filtering_behavior = r.filtering_behavior;
-				res.type = r.type ?? 'unknown';
+				res.type = legacy_nat_type(r.mapping_behavior, r.filtering_behavior);
 				res.method = used_method;
 				res.note = r.note;
 				done = true;
