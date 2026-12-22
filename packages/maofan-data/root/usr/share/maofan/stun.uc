@@ -150,7 +150,7 @@ function probe_via_binary(target_host, target_port, wan_ip, wan_dev, wan_status)
 	if (!r)
 		return null;
 	// If upstream router hijacks port-53 DNS to Fake-IP, resolve STUN host via DoH and retry
-	if (!r.ok && r.code == 'dns_failed' && !is_ipv4_literal(target_host)) {
+	if (!r.ok && r.code == 'DnsFailed' && !is_ipv4_literal(target_host)) {
 		let doh_ip = query_doh_a(target_host);
 		if (doh_ip) {
 			let r2 = run_native_stun(target_host, target_port, wan_ip, wan_dev, wan_status, doh_ip);
