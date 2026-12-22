@@ -2,26 +2,24 @@
  * maofan-stun: Minimal static RFC 5780 / RFC 3489 STUN NAT detector for OpenWrt.
  * Zero external runtime dependencies, ~25 KB when statically linked with musl.
  *
- * Uses separate UDP sockets for Mapping (Socket A) and Filtering (Socket B)
- * per RFC 5780 so probing OTHER-ADDRESS never punches a pinhole that would
- * falsely classify Port-Restricted NAT (NAT3) as Full-Cone NAT (NAT1).
+ * Uses one UDP socket for both Mapping and Filtering tests. Filtering runs
+ * first so probing OTHER-ADDRESS cannot affect the filtering classification.
  */
 
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <getopt.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
-#include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -45,6 +43,45 @@ typedef struct {
 	addr4_t mapped;
 	addr4_t other;
 } stun_resp_t;
+
+typedef enum {
+	// The mapping behavior is unknown or has not been determined.
+	MAPPING_BEHAVIOR_UNKNOWN,
+	// The STUN server does not support the required features for the mapping test.
+	MAPPING_BEHAVIOR_UNSUPPORTED_SERVER,
+	// No NAT is present; the client has a direct public address.
+	MAPPING_BEHAVIOR_DIRECT,
+	// Endpoint-Independent Mapping: the NAT reuses the same mapped address for all destinations.
+	MAPPING_BEHAVIOR_ENDPOINT_INDEPENDENT,
+	// Address-Dependent Mapping: the NAT assigns a different mapped address for each distinct destination address.
+	MAPPING_BEHAVIOR_ADDRESS_DEPENDENT,
+	// Address and Port-Dependent Mapping: the NAT assigns a different mapped address for each distinct destination address and port.
+	MAPPING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT,
+	// The mapping behavior test failed.
+	MAPPING_BEHAVIOR_FAIL
+} mapping_behavior_t;
+
+typedef enum {
+	// The filtering behavior is unknown or has not been determined.
+	FILTERING_BEHAVIOR_UNKNOWN,
+	// The STUN server does not support the required features for the filtering test.
+	FILTERING_BEHAVIOR_UNSUPPORTED_SERVER,
+	// Endpoint-Independent Filtering: the NAT allows packets from any source address and port.
+	FILTERING_BEHAVIOR_ENDPOINT_INDEPENDENT,
+	// Address-Dependent Filtering: the NAT only allows packets from the same source address the endpoint previously sent to.
+	FILTERING_BEHAVIOR_ADDRESS_DEPENDENT,
+	// Address and Port-Dependent Filtering: the NAT only allows packets from the same source address and port the endpoint previously sent to.
+	FILTERING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT,
+	// Filtering test applies only to UDP.
+	FILTERING_BEHAVIOR_NONE
+} filtering_behavior_t;
+
+typedef enum {
+	STUN_REQ_OK,
+	STUN_REQ_PARSE_FAILED,
+	STUN_REQ_FROM_MISMATCH,
+	STUN_REQ_TIMEOUT
+} stun_request_status_t;
 
 static uint16_t rd16(const uint8_t *p) {
 	return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
@@ -121,7 +158,8 @@ static void json_escape(const char *s) {
 	putchar('"');
 }
 
-static int create_bound_udp(const char *wan_ip, const char *wan_dev, uint16_t *out_local_port) {
+static int create_bound_udp(const char *wan_ip, const char *wan_dev,
+                            uint16_t local_port, uint16_t *out_local_port) {
 	int fd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (fd < 0) return -1;
 
@@ -144,7 +182,7 @@ static int create_bound_udp(const char *wan_ip, const char *wan_dev, uint16_t *o
 	struct sockaddr_in local;
 	memset(&local, 0, sizeof(local));
 	local.sin_family = AF_INET;
-	local.sin_port = 0;
+	local.sin_port = htons(local_port);
 	if (wan_ip && wan_ip[0]) {
 		if (inet_pton(AF_INET, wan_ip, &local.sin_addr) != 1) {
 			close(fd);
@@ -189,7 +227,7 @@ static int query_dns_a_direct(const char *domain, const char *dns_ip,
 	if (inet_pton(AF_INET, dns_ip, &dest.sin_addr) != 1)
 		return 0;
 
-	int fd = create_bound_udp(wan_ip, wan_dev, NULL);
+	int fd = create_bound_udp(wan_ip, wan_dev, 0, NULL);
 	if (fd < 0) return 0;
 
 	uint8_t pkt[512];
@@ -266,12 +304,12 @@ static int query_dns_a_direct(const char *domain, const char *dns_ip,
 	return 0;
 }
 
-static int resolve_host(const char *host, const char *forced_ip,
+static int resolve_host(const char *host, const char *overwrite_ip,
                         const char *wan_ip, const char *wan_dev,
-                        const char **dns_list, int dns_cnt,
+                        const char **dns_list, int dns_count,
                         int timeout_ms, uint32_t *out_ip) {
 	struct in_addr in;
-	if (forced_ip && forced_ip[0] && inet_pton(AF_INET, forced_ip, &in) == 1) {
+	if (overwrite_ip && overwrite_ip[0] && inet_pton(AF_INET, overwrite_ip, &in) == 1) {
 		*out_ip = in.s_addr;
 		return 1;
 	}
@@ -306,7 +344,7 @@ static int resolve_host(const char *host, const char *forced_ip,
 
 	/* 2. Bypass Fake-IP via direct WAN UDP DNS queries */
 	const char *defaults[2] = { "223.5.5.5", "119.29.29.29" };
-	for (int i = 0; i < dns_cnt; i++) {
+	for (int i = 0; i < dns_count; i++) {
 		if (query_dns_a_direct(host, dns_list[i], wan_ip, wan_dev, timeout_ms, out_ip))
 			return 1;
 	}
@@ -399,6 +437,9 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 	dest.sin_addr.s_addr = dest_ip;
 	dest.sin_port = htons(dest_port);
 
+	int from_unexpected = 0;
+	int parse_failed = 0;
+
 	uint8_t rx[2048];
 	for (int attempt = 0; attempt < 2; attempt++) {
 		(void)sendto(fd, pkt, 20 + attr_len, 0, (struct sockaddr *)&dest, sizeof(dest));
@@ -413,238 +454,152 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 
 			uint32_t fip = from.sin_addr.s_addr;
 			uint16_t fport = ntohs(from.sin_port);
-			if (match_mode == 0 && (fip != expect_ip || fport != expect_port)) continue;
-			if (match_mode == 1 && (fip == expect_ip || fport == expect_port)) continue;
-			if (match_mode == 2 && (fip != expect_ip || fport == expect_port)) continue;
-
-			if (parse_stun_resp(rx, (size_t)n, tid, out))
-				return 1;
-		}
-	}
-	return 0;
-}
-
-static int is_safe_ifname(const char *s) {
-	if (!s || !s[0]) return 0;
-	size_t n = 0;
-	for (const char *p = s; *p; p++, n++) {
-		unsigned char c = (unsigned char)*p;
-		int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-		         (c >= '0' && c <= '9') || c == '_' || c == '.' || c == ':' || c == '-';
-		if (!ok || n >= 32) return 0;
-	}
-	return n > 0;
-}
-
-typedef struct {
-	volatile sig_atomic_t active; /* 0=none, 1=nft, 2=iptables input_wan_rule, 3=iptables INPUT */
-	char handle[32];
-	char wan_dev[36];
-	char wan_ip[INET_ADDRSTRLEN];
-	char port_str[8];
-} pinhole_t;
-
-static pinhole_t g_pinhole;
-
-static int run_prog_capture(char *const argv[], char *out, size_t out_sz) {
-	int pfd[2] = { -1, -1 };
-	if (out && out_sz > 0) {
-		out[0] = '\0';
-		if (pipe(pfd) < 0) return -1;
-	}
-	pid_t pid = fork();
-	if (pid < 0) {
-		if (pfd[0] >= 0) close(pfd[0]);
-		if (pfd[1] >= 0) close(pfd[1]);
-		return -1;
-	}
-	if (pid == 0) {
-		int devnull = open("/dev/null", O_RDWR);
-		if (devnull >= 0) {
-			dup2(devnull, STDIN_FILENO);
-			dup2(devnull, STDERR_FILENO);
-			if (pfd[1] < 0) dup2(devnull, STDOUT_FILENO);
-			if (devnull > 2) close(devnull);
-		}
-		if (pfd[1] >= 0) {
-			close(pfd[0]);
-			dup2(pfd[1], STDOUT_FILENO);
-			close(pfd[1]);
-		}
-		execvp(argv[0], argv);
-		_exit(127);
-	}
-	if (pfd[1] >= 0) close(pfd[1]);
-	if (pfd[0] >= 0) {
-		size_t used = 0;
-		while (used + 1 < out_sz) {
-			ssize_t r = read(pfd[0], out + used, out_sz - 1 - used);
-			if (r < 0) {
-				if (errno == EINTR) continue;
-				break;
+			switch(match_mode) {
+				case 0:
+					if (fip != expect_ip || fport != expect_port) {
+						from_unexpected = 1;
+						continue;
+					}
+					break;
+				case 1:
+					if (fip == expect_ip || fport == expect_port) {
+						from_unexpected = 1;
+						continue;
+					}
+					break;
+				case 2:
+					if (fip != expect_ip || fport == expect_port) {
+						from_unexpected = 1;
+						continue;
+					}
+					break;
 			}
-			if (r == 0) break;
-			used += (size_t)r;
-		}
-		out[used] = '\0';
-		close(pfd[0]);
-	}
-	int status = 0;
-	while (waitpid(pid, &status, 0) < 0) {
-		if (errno != EINTR) return -1;
-	}
-	return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
-}
+			from_unexpected = 0;
 
-static void pinhole_close(void) {
-	int mode = (int)g_pinhole.active;
-	if (!mode) return;
-	g_pinhole.active = 0;
-
-	if (mode == 1 && g_pinhole.handle[0]) {
-		char *argv[] = {
-			"nft", "delete", "rule", "inet", "fw4", "input",
-			"handle", g_pinhole.handle, NULL
-		};
-		(void)run_prog_capture(argv, NULL, 0);
-	} else if (mode == 2 || mode == 3) {
-		char *argv[16];
-		int n = 0;
-		argv[n++] = "iptables";
-		argv[n++] = "-w";
-		argv[n++] = "2";
-		argv[n++] = "-D";
-		argv[n++] = (mode == 2) ? "input_wan_rule" : "INPUT";
-		if (g_pinhole.wan_dev[0]) {
-			argv[n++] = "-i";
-			argv[n++] = g_pinhole.wan_dev;
-		}
-		if (g_pinhole.wan_ip[0]) {
-			argv[n++] = "-d";
-			argv[n++] = g_pinhole.wan_ip;
-		}
-		argv[n++] = "-p";
-		argv[n++] = "udp";
-		argv[n++] = "--dport";
-		argv[n++] = g_pinhole.port_str;
-		argv[n++] = "-j";
-		argv[n++] = "ACCEPT";
-		argv[n] = NULL;
-		(void)run_prog_capture(argv, NULL, 0);
-	}
-}
-
-static void pinhole_on_signal(int sig) {
-	pinhole_close();
-	_exit(128 + sig);
-}
-
-/*
- * Open a single ephemeral UDP port in OpenWrt's fw4 input chain (or iptables
- * fallback) solely for Socket B's 1-3s RFC 5780 filtering test (#62), so
- * changed-IP / changed-port replies from the STUN server are not rejected by
- * default wan input=REJECT under CGNAT or double-NAT setups.
- */
-static void pinhole_open(const char *wan_dev, const char *wan_ip, uint16_t local_port) {
-	if (!local_port || g_pinhole.active) return;
-
-	g_pinhole.handle[0] = '\0';
-	g_pinhole.wan_dev[0] = '\0';
-	g_pinhole.wan_ip[0] = '\0';
-	snprintf(g_pinhole.port_str, sizeof(g_pinhole.port_str), "%u", (unsigned)local_port);
-
-	char dev_quoted[40];
-	int has_dev = is_safe_ifname(wan_dev);
-	if (has_dev) {
-		snprintf(g_pinhole.wan_dev, sizeof(g_pinhole.wan_dev), "%s", wan_dev);
-		snprintf(dev_quoted, sizeof(dev_quoted), "\"%s\"", wan_dev);
-	}
-	struct in_addr tmp_in;
-	int has_ip = (wan_ip && wan_ip[0] && inet_pton(AF_INET, wan_ip, &tmp_in) == 1);
-	if (has_ip) {
-		snprintf(g_pinhole.wan_ip, sizeof(g_pinhole.wan_ip), "%s", wan_ip);
-	}
-
-	/* 1. Try OpenWrt fw4 (nftables) */
-	char *nft_argv[20];
-	int n = 0;
-	nft_argv[n++] = "nft";
-	nft_argv[n++] = "-e";
-	nft_argv[n++] = "-a";
-	nft_argv[n++] = "insert";
-	nft_argv[n++] = "rule";
-	nft_argv[n++] = "inet";
-	nft_argv[n++] = "fw4";
-	nft_argv[n++] = "input";
-	if (has_dev) {
-		nft_argv[n++] = "iifname";
-		nft_argv[n++] = dev_quoted;
-	}
-	if (has_ip) {
-		nft_argv[n++] = "ip";
-		nft_argv[n++] = "daddr";
-		nft_argv[n++] = g_pinhole.wan_ip;
-	}
-	nft_argv[n++] = "udp";
-	nft_argv[n++] = "dport";
-	nft_argv[n++] = g_pinhole.port_str;
-	nft_argv[n++] = "accept";
-	nft_argv[n++] = "comment";
-	nft_argv[n++] = "\"maofan-stun-tmp\"";
-	nft_argv[n] = NULL;
-
-	char out[512];
-	if (run_prog_capture(nft_argv, out, sizeof(out)) == 0) {
-		const char *hp = strstr(out, "handle ");
-		if (hp) {
-			hp += 7;
-			size_t k = 0;
-			while (*hp >= '0' && *hp <= '9' && k + 1 < sizeof(g_pinhole.handle)) {
-				g_pinhole.handle[k++] = *hp++;
+			if (parse_stun_resp(rx, (size_t)n, tid, out)) {
+				parse_failed = 0;
+				return STUN_REQ_OK;
 			}
-			g_pinhole.handle[k] = '\0';
-			if (k > 0) {
-				g_pinhole.active = 1;
-				return;
-			}
+
+			parse_failed = 1;
 		}
 	}
 
-	/* 2. Fallback for legacy fw3 (iptables) */
-	for (int try_mode = 2; try_mode <= 3; try_mode++) {
-		char *ipt_argv[18];
-		int m = 0;
-		ipt_argv[m++] = "iptables";
-		ipt_argv[m++] = "-w";
-		ipt_argv[m++] = "2";
-		ipt_argv[m++] = "-I";
-		ipt_argv[m++] = (try_mode == 2) ? "input_wan_rule" : "INPUT";
-		ipt_argv[m++] = "1";
-		if (has_dev) {
-			ipt_argv[m++] = "-i";
-			ipt_argv[m++] = g_pinhole.wan_dev;
-		}
-		if (has_ip) {
-			ipt_argv[m++] = "-d";
-			ipt_argv[m++] = g_pinhole.wan_ip;
-		}
-		ipt_argv[m++] = "-p";
-		ipt_argv[m++] = "udp";
-		ipt_argv[m++] = "--dport";
-		ipt_argv[m++] = g_pinhole.port_str;
-		ipt_argv[m++] = "-j";
-		ipt_argv[m++] = "ACCEPT";
-		ipt_argv[m] = NULL;
-		if (run_prog_capture(ipt_argv, NULL, 0) == 0) {
-			g_pinhole.active = try_mode;
-			return;
-		}
+	if (parse_failed)
+		return STUN_REQ_PARSE_FAILED;
+
+	if (from_unexpected)
+		return STUN_REQ_FROM_MISMATCH;
+
+	return STUN_REQ_TIMEOUT;
+}
+
+static const char *mapping_behavior_name(mapping_behavior_t behavior) {
+	switch (behavior) {
+	case MAPPING_BEHAVIOR_UNSUPPORTED_SERVER: return "UnsupportedServer";
+	case MAPPING_BEHAVIOR_DIRECT: return "Direct";
+	case MAPPING_BEHAVIOR_ENDPOINT_INDEPENDENT: return "EndpointIndependent";
+	case MAPPING_BEHAVIOR_ADDRESS_DEPENDENT: return "AddressDependent";
+	case MAPPING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT: return "AddressAndPortDependent";
+	case MAPPING_BEHAVIOR_FAIL: return "Fail";
+	case MAPPING_BEHAVIOR_UNKNOWN:
+	default: return "Unknown";
+	}
+}
+
+static const char *filtering_behavior_name(filtering_behavior_t behavior) {
+	switch (behavior) {
+	case FILTERING_BEHAVIOR_UNSUPPORTED_SERVER: return "UnsupportedServer";
+	case FILTERING_BEHAVIOR_ENDPOINT_INDEPENDENT: return "EndpointIndependent";
+	case FILTERING_BEHAVIOR_ADDRESS_DEPENDENT: return "AddressDependent";
+	case FILTERING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT: return "AddressAndPortDependent";
+	case FILTERING_BEHAVIOR_NONE: return "None";
+	case FILTERING_BEHAVIOR_UNKNOWN:
+	default: return "Unknown";
+	}
+}
+
+static void make_nat_note(mapping_behavior_t mapping, filtering_behavior_t filtering,
+                            char *out, size_t out_sz) {
+	static const char *const nat_names[3][3] = {
+		{ "NAT1（全锥形）", "NAT2（受限锥形）", "NAT3（端口受限锥形）" },
+		{ "NAT4", "NAT5", "NAT6" },
+		{ "NAT7", "NAT8", "NAT9（对称形）" }
+	};
+	int map_index = -1, filter_index = -1;
+	const char *map_note, *filter_note;
+
+	if (!out || !out_sz) return;
+	out[0] = '\0';
+
+	switch (mapping) {
+	case MAPPING_BEHAVIOR_ENDPOINT_INDEPENDENT:
+		map_index = 0;
+		map_note = "映射与目的 IP 地址及端口无关";
+		break;
+	case MAPPING_BEHAVIOR_ADDRESS_DEPENDENT:
+		map_index = 1;
+		map_note = "映射取决于目的 IP 地址";
+		break;
+	case MAPPING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT:
+		map_index = 2;
+		map_note = "映射取决于目的 IP 地址及端口";
+		break;
+	case MAPPING_BEHAVIOR_UNSUPPORTED_SERVER:
+		map_note = "服务器不支持映射行为测试";
+		break;
+	case MAPPING_BEHAVIOR_FAIL:
+		map_note = "映射行为测试失败";
+		break;
+	case MAPPING_BEHAVIOR_DIRECT:
+		map_note = "本次 UDP 探测未观察到地址或端口转换";
+		break;
+	case MAPPING_BEHAVIOR_UNKNOWN:
+	default:
+		map_note = "映射行为未知";
+		break;
+	}
+
+	switch (filtering) {
+	case FILTERING_BEHAVIOR_ENDPOINT_INDEPENDENT:
+		filter_index = 0;
+		filter_note = "允许来自任意 IP 地址和端口的数据包";
+		break;
+	case FILTERING_BEHAVIOR_ADDRESS_DEPENDENT:
+		filter_index = 1;
+		filter_note = "仅允许来自此前通信过的目的 IP 地址的数据包";
+		break;
+	case FILTERING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT:
+		filter_index = 2;
+		filter_note = "仅允许来自此前通信过的目的 IP 地址及端口的数据包";
+		break;
+	case FILTERING_BEHAVIOR_UNSUPPORTED_SERVER:
+		filter_note = "服务器不支持过滤行为测试";
+		break;
+	case FILTERING_BEHAVIOR_NONE:
+		filter_note = "过滤行为测试不适用（仅适用于 UDP）";
+		break;
+	case FILTERING_BEHAVIOR_UNKNOWN:
+	default:
+		filter_note = "过滤行为未知";
+		break;
+	}
+
+	if (mapping == MAPPING_BEHAVIOR_DIRECT) {
+		snprintf(out, out_sz, "Direct（无 NAT）：%s；过滤行为：%s",
+		         map_note, filter_note);
+	} else if (map_index >= 0 && filter_index >= 0) {
+		snprintf(out, out_sz, "%s：%s；%s",
+		         nat_names[map_index][filter_index], map_note, filter_note);
+	} else {
+		snprintf(out, out_sz, "映射行为：%s；过滤行为：%s",
+		         map_note, filter_note);
 	}
 }
 
 static void print_result(int ok, const char *server, uint16_t port,
                          const char *resolved_ip, const char *public_ip, uint16_t public_port,
-                         const char *nat_type, const char *code,
+                         mapping_behavior_t mapping, filtering_behavior_t filtering, const char *code,
                          const char *note, const char *error) {
 	printf("{\"ok\":%s,\"server\":", ok ? "true" : "false");
 	json_escape(server);
@@ -658,8 +613,10 @@ static void print_result(int ok, const char *server, uint16_t port,
 		json_escape(public_ip);
 		printf(",\"public_port\":%u", (unsigned)public_port);
 	}
-	printf(",\"type\":");
-	json_escape(nat_type);
+	printf(",\"mapping_behavior\":");
+	json_escape(mapping_behavior_name(mapping));
+	printf(",\"filtering_behavior\":");
+	json_escape(filtering_behavior_name(filtering));
 	if (code && code[0]) {
 		printf(",\"code\":");
 		json_escape(code);
@@ -675,26 +632,58 @@ static void print_result(int ok, const char *server, uint16_t port,
 	printf("}\n");
 }
 
+static const char *maofan_stun_help(void) {
+	const char *help =
+		"Usage:\n"
+		" maofan-stun [options] [server] [port]\n"
+		"\n"
+		"Options:\n"
+		" -b <addr>            local WAN IPv4 address to bind UDP sockets\n"
+		" -i <interface>       network interface for WAN-bound UDP sockets\n"
+		" -l <port>            local UDP port for NAT tests (default: 0, automatic)\n"
+		" -a <addr>            override the STUN server IPv4 address\n"
+		" -d <addr>            DNS server IPv4 address (repeatable, max 4)\n"
+		"                       (default: 223.5.5.5, 119.29.29.29)\n"
+		" -t <milliseconds>    request timeout (300-5000 ms, default: 1500)\n"
+		" -V                   show version\n"
+		" -H, --help           display this help and exit\n"
+		"\n"
+		"Arguments:\n"
+		" [server]             STUN server hostname or IPv4 address\n"
+		"                       (default: stun6.gou.fan)\n"
+		" [port]               STUN server UDP port (default: 3478)\n";
+
+	return help;
+}
+
 int main(int argc, char **argv) {
-	const char *host = "stun6.gou.fan";
-	uint16_t port = 3478;
-	const char *forced_ip = NULL;
+	const char *server = "stun6.gou.fan";
+	uint16_t server_port = 3478;
 	const char *wan_ip = NULL;
 	const char *wan_dev = NULL;
+	uint16_t local_port = 0;
+	const char *overwrite_ip = NULL;
 	const char *dns_list[4];
-	int dns_cnt = 0;
+	int dns_count = 0;
 	int timeout_ms = 1500;
 
+	static const struct option long_options[] = {
+		{ "help", no_argument, NULL, 'H' },
+		{ NULL, 0, NULL, 0 }
+	};
+
 	int opt;
-	while ((opt = getopt(argc, argv, "h:p:a:b:i:d:t:V")) != -1) {
+	while ((opt = getopt_long(argc, argv, "b:i:l:a:d:t:VH", long_options, NULL)) != -1) {
 		switch (opt) {
-			case 'h': host = optarg; break;
-			case 'p': port = (uint16_t)atoi(optarg); break;
-			case 'a': forced_ip = optarg; break;
 			case 'b': wan_ip = optarg; break;
 			case 'i': wan_dev = optarg; break;
+			case 'l': {
+				local_port = (uint16_t)atoi(optarg);
+				break;
+			}
+			case 'a': overwrite_ip = optarg; break;
 			case 'd':
-				if (dns_cnt < 4) dns_list[dns_cnt++] = optarg;
+				if (dns_count < 4) dns_list[dns_count++] = optarg;
 				break;
 			case 't':
 				timeout_ms = atoi(optarg);
@@ -704,127 +693,169 @@ int main(int argc, char **argv) {
 			case 'V':
 				printf("maofan-stun %s\n", MAOFAN_STUN_VER);
 				return 0;
+			case 'H':
+				printf("%s", maofan_stun_help());
+				return 0;
 			default:
+				fprintf(stderr, "%s", maofan_stun_help());
 				return 2;
 		}
 	}
-	if (!port) port = 3478;
 
+	switch (argc - optind) {
+		case 1:
+			server = argv[optind];
+			break;
+		case 2:
+			server = argv[optind];
+			server_port = (uint16_t)atoi(argv[optind + 1]);
+			if (!server_port) server_port = 3478;
+			break;
+	}
+
+	/* Resolve Server IPv4 Address */
 	uint32_t ip1 = 0;
-	if (!resolve_host(host, forced_ip, wan_ip, wan_dev, dns_list, dns_cnt, timeout_ms, &ip1)) {
-		print_result(0, host, port, NULL, NULL, 0, "unknown", "dns_failed",
+	if (!resolve_host(server, overwrite_ip, wan_ip, wan_dev, dns_list, dns_count, timeout_ms, &ip1)) {
+		print_result(0, server, server_port, NULL, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "DnsFailed",
 		             "STUN 服务器无可用 IPv4 解析", "STUN 服务器无可用 IPv4 解析");
 		return 1;
 	}
 	char ip1_str[INET_ADDRSTRLEN];
 	inet_ntop(AF_INET, &ip1, ip1_str, sizeof(ip1_str));
 
-	/* Socket A: Mapping Behavior Test (RFC 5780 Test I + II) */
-	uint16_t local_port_a = 0;
-	int fd_a = create_bound_udp(wan_ip, wan_dev, &local_port_a);
-	if (fd_a < 0) {
-		print_result(0, host, port, ip1_str, NULL, 0, "unknown", "bind_failed",
+	/* Use one UDP socket for Binding Test and both Mapping and Filtering Behavior Tests. */
+	uint16_t bind_port = 0;
+	int fd = create_bound_udp(wan_ip, wan_dev, local_port, &bind_port);
+	if (fd < 0) {
+		print_result(0, server, server_port, ip1_str, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "BindFailed",
 		             "无法绑定 WAN 出口 UDP 套接字", "无法绑定 WAN 出口 UDP 套接字");
 		return 1;
 	}
 
-	stun_resp_t r1;
-	if (!stun_request(fd_a, ip1, port, 0, 0, ip1, port, timeout_ms, &r1)) {
-		close(fd_a);
-		print_result(0, host, port, ip1_str, NULL, 0, "unknown", "timeout",
-		             "STUN 服务器无响应或返回不兼容", "STUN 服务器无响应或返回不兼容");
+	/* Test I: Binding Test: => [MAPPED-ADDRESS, OTHER-ADDRESS] */
+	stun_resp_t result_bind;
+	stun_request_status_t status_bind = stun_request(fd, ip1, server_port, 0, 0, ip1, server_port, timeout_ms, &result_bind);
+	if (status_bind != STUN_REQ_OK) {
+		close(fd);
+		if (status_bind != STUN_REQ_TIMEOUT) {
+			print_result(0, server, server_port, ip1_str, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "UnsupportedServer",
+			             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
+		} else {
+			print_result(0, server, server_port, ip1_str, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "BindingFailed",
+			             "STUN 服务器无响应", "STUN 服务器无响应");
+		}
 		return 1;
 	}
 
 	char pub_str[INET_ADDRSTRLEN];
-	inet_ntop(AF_INET, &r1.mapped.ip, pub_str, sizeof(pub_str));
+	inet_ntop(AF_INET, &result_bind.mapped.ip, pub_str, sizeof(pub_str));
 
-	/* Direct public IP check */
-	struct in_addr wan_in;
-	if (wan_ip && wan_ip[0] && inet_pton(AF_INET, wan_ip, &wan_in) == 1 &&
-	    r1.mapped.ip == wan_in.s_addr && r1.mapped.port == local_port_a) {
-		close(fd_a);
-		print_result(1, host, port, ip1_str, pub_str, r1.mapped.port, "open", "ok",
-		             "本次 UDP 探测未观察到地址或端口转换", NULL);
-		return 0;
-	}
-
-	if (!r1.other.valid || r1.other.ip == ip1 || r1.other.port == port) {
-		close(fd_a);
-		print_result(0, host, port, ip1_str, pub_str, r1.mapped.port, "unknown", "no_other",
+	/* OTHER-ADDRESS check */
+	if (!result_bind.other.valid || result_bind.other.ip == ip1 || result_bind.other.port == server_port) {
+		close(fd);
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "UnsupportedServer",
 		             "已获取公网 IPv4；服务器未返回完整探测所需的替代地址",
 		             "服务器未返回 OTHER-ADDRESS/CHANGED-ADDRESS");
 		return 0;
 	}
 
-	/* Mapping Test II: probe OTHER-ADDRESS using same Socket A */
-	stun_resp_t r2;
-	int got_r2 = stun_request(fd_a, r1.other.ip, r1.other.port, 0, 0,
-	                          r1.other.ip, r1.other.port, timeout_ms, &r2);
-	close(fd_a);
-
-	if (!got_r2) {
-		print_result(0, host, port, ip1_str, pub_str, r1.mapped.port, "unknown", "other_timeout",
-		             "已获取公网 IPv4；服务器备用地址无响应，无法完成 NAT 细分",
-		             "STUN 备用地址无响应");
-		return 0;
-	}
-
-	if (r2.mapped.ip != r1.mapped.ip || r2.mapped.port != r1.mapped.port) {
-		print_result(1, host, port, ip1_str, pub_str, r1.mapped.port, "symmetric", "ok",
-		             "NAT4（对称形）：访问不同目标的 UDP 公网映射不同", NULL);
-		return 0;
-	}
-
-	/* Socket B: Fresh UDP port for Filtering Test (never touched OTHER-ADDRESS!) */
-	uint16_t local_port_b = 0;
-	int fd_b = create_bound_udp(wan_ip, wan_dev, &local_port_b);
-	if (fd_b < 0) {
-		print_result(0, host, port, ip1_str, pub_str, r1.mapped.port, "unknown", "bind_failed",
-		             "无法创建过滤行为探测套接字", "无法创建过滤行为探测套接字");
+	/*
+	 * Run Filtering Behavior Tests before probing OTHER-ADDRESS. Both tests
+	 * send requests to the primary server, so they do not create a mapping
+	 * toward the alternate endpoint before the filtering behavior is tested.
+	 */
+	/* Filtering Behavior Test */
+	filtering_behavior_t filtering_behavior;
+	/* Filtering Test II: CHANGE-REQUEST IP + Port (0x06) */
+	stun_resp_t result_filter;
+	stun_request_status_t status_filter = stun_request(fd, ip1, server_port, 0x06, 0, result_bind.other.ip, result_bind.other.port, timeout_ms, &result_filter);
+	if (status_filter == STUN_REQ_OK) {
+		filtering_behavior = FILTERING_BEHAVIOR_ENDPOINT_INDEPENDENT;
+	} else if (status_filter != STUN_REQ_TIMEOUT) {
+		close(fd);
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
+		             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 		return 1;
+	} else {
+		/* Filtering Test III: CHANGE-REQUEST Port (0x02) */
+		stun_resp_t result_filter2;
+		stun_request_status_t status_filter2 = stun_request(fd, ip1, server_port, 0x02, 0, ip1, result_bind.other.port, timeout_ms, &result_filter2);
+		if (status_filter2 == STUN_REQ_OK) {
+			filtering_behavior = FILTERING_BEHAVIOR_ADDRESS_DEPENDENT;
+		} else if (status_filter2 != STUN_REQ_TIMEOUT) {
+			close(fd);
+			print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
+			             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
+			return 1;
+		/* Address and Port Dependent OR Unsupported Server */
+		} else {
+			filtering_behavior = FILTERING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT;
+		}
 	}
 
-	/* Establish mapping strictly to (ip1, port) only */
-	stun_resp_t rb;
-	if (!stun_request(fd_b, ip1, port, 0, 0, ip1, port, timeout_ms, &rb)) {
-		close(fd_b);
-		print_result(0, host, port, ip1_str, pub_str, r1.mapped.port, "unknown", "timeout",
-		             "过滤探测握手失败", "过滤探测握手失败");
-		return 1;
+	/*
+	 * probe OTHER-ADDRESS after Filtering Tests are complete.
+	 */
+	/* Mapping Behavior Test */
+	mapping_behavior_t mapping_behavior;
+	struct in_addr wan_in;
+	/* Direct Mapping */
+	if (wan_ip && wan_ip[0] && inet_pton(AF_INET, wan_ip, &wan_in) == 1 &&
+	    result_bind.mapped.ip == wan_in.s_addr && result_bind.mapped.port == bind_port) {
+		mapping_behavior = MAPPING_BEHAVIOR_DIRECT;
+	} else {
+		/* Mapping Test II: OTHER-ADDRESS, server_port */
+		stun_resp_t result_map;
+		stun_request_status_t status_map = stun_request(fd, result_bind.other.ip, server_port, 0, 0,
+		                                                result_bind.other.ip, server_port, timeout_ms, &result_map);
+		if (status_map != STUN_REQ_OK) {
+			close(fd);
+			if (status_map != STUN_REQ_TIMEOUT) {
+				print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+				             MAPPING_BEHAVIOR_UNSUPPORTED_SERVER, filtering_behavior, "UnsupportedServer",
+				             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
+			} else {
+				print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+					         MAPPING_BEHAVIOR_FAIL, filtering_behavior, "BindingFailed",
+				             "STUN 备用地址无响应", "STUN 备用地址无响应");
+			}
+			return 1;
+		/* Endpoint-Independent Mapping */
+		} else if (result_map.mapped.ip == result_bind.mapped.ip &&
+		           result_map.mapped.port == result_bind.mapped.port) {
+			mapping_behavior = MAPPING_BEHAVIOR_ENDPOINT_INDEPENDENT;
+		} else {
+			/* Mapping Test III: OTHER-ADDRESS */
+			stun_resp_t result_map2;
+			stun_request_status_t status_map2 = stun_request(fd, result_bind.other.ip, result_bind.other.port, 0, 0,
+			                                                 result_bind.other.ip, result_bind.other.port, timeout_ms, &result_map2);
+			if (status_map2 != STUN_REQ_OK) {
+				close(fd);
+				if (status_map2 != STUN_REQ_TIMEOUT) {
+					print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+					             MAPPING_BEHAVIOR_UNSUPPORTED_SERVER, filtering_behavior, "UnsupportedServer",
+					             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
+				} else {
+					print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+						         MAPPING_BEHAVIOR_FAIL, filtering_behavior, "BindingFailed",
+					             "STUN 备用地址无响应", "STUN 备用地址无响应");
+				}
+				return 1;
+			/* Address-Dependent Mapping */
+			} else if (result_map2.mapped.ip == result_map.mapped.ip &&
+			           result_map2.mapped.port == result_map.mapped.port) {
+				mapping_behavior = MAPPING_BEHAVIOR_ADDRESS_DEPENDENT;
+			/* Address and Port-Dependent Mapping */
+			} else {
+				mapping_behavior = MAPPING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT;
+			}
+		}
 	}
 
-	/* Open temporary single-port fw4/iptables pinhole only for filtering replies (#62) */
-	atexit(pinhole_close);
-	struct sigaction sa;
-	memset(&sa, 0, sizeof(sa));
-	sa.sa_handler = pinhole_on_signal;
-	sigaction(SIGINT, &sa, NULL);
-	sigaction(SIGTERM, &sa, NULL);
-	pinhole_open(wan_dev, wan_ip, local_port_b);
-
-	/* Filtering Test 1: CHANGE-REQUEST IP + Port (0x06) -> NAT1 Full Cone */
-	stun_resp_t rc;
-	if (stun_request(fd_b, ip1, port, 0x06, 1, ip1, port, timeout_ms, &rc)) {
-		pinhole_close();
-		close(fd_b);
-		print_result(1, host, port, ip1_str, pub_str, r1.mapped.port, "full-cone", "ok",
-		             "NAT1（全锥形）：映射一致，允许任意外部主机主动回连", NULL);
-		return 0;
-	}
-
-	/* Filtering Test 2: CHANGE-REQUEST Port only (0x02) -> NAT2 Restricted vs NAT3 Port-Restricted */
-	if (stun_request(fd_b, ip1, port, 0x02, 2, ip1, port, timeout_ms, &rc)) {
-		pinhole_close();
-		close(fd_b);
-		print_result(1, host, port, ip1_str, pub_str, r1.mapped.port, "restricted", "ok",
-		             "NAT2（受限锥形）：映射一致，同 IP 换端口可回连", NULL);
-		return 0;
-	}
-
-	pinhole_close();
-	close(fd_b);
-	print_result(1, host, port, ip1_str, pub_str, r1.mapped.port, "port-restricted", "ok",
-	             "NAT3（端口受限锥形）：映射一致，仅原 IP 与原端口可回连", NULL);
+	close(fd);
+	char note[512];
+	make_nat_note(mapping_behavior, filtering_behavior, note, sizeof(note));
+	print_result(1, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+	             mapping_behavior, filtering_behavior, "Ok", note, NULL);
 	return 0;
 }
