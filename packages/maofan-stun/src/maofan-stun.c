@@ -159,7 +159,7 @@ static void json_escape(const char *s) {
 }
 
 static int create_bound_udp(const char *wan_ip, const char *wan_dev,
-                            uint16_t local_port, uint16_t *out_local_port) {
+                            uint16_t local_port) {
 	int fd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (fd < 0) return -1;
 
@@ -195,13 +195,6 @@ static int create_bound_udp(const char *wan_ip, const char *wan_dev,
 		close(fd);
 		return -1;
 	}
-	if (out_local_port) {
-		socklen_t alen = sizeof(local);
-		if (getsockname(fd, (struct sockaddr *)&local, &alen) == 0)
-			*out_local_port = ntohs(local.sin_port);
-		else
-			*out_local_port = 0;
-	}
 	return fd;
 }
 
@@ -227,7 +220,7 @@ static int query_dns_a_direct(const char *domain, const char *dns_ip,
 	if (inet_pton(AF_INET, dns_ip, &dest.sin_addr) != 1)
 		return 0;
 
-	int fd = create_bound_udp(wan_ip, wan_dev, 0, NULL);
+	int fd = create_bound_udp(wan_ip, wan_dev, 0);
 	if (fd < 0) return 0;
 
 	uint8_t pkt[512];
@@ -727,8 +720,7 @@ int main(int argc, char **argv) {
 	inet_ntop(AF_INET, &ip1, ip1_str, sizeof(ip1_str));
 
 	/* Use one UDP socket for Binding Test and both Mapping and Filtering Behavior Tests. */
-	uint16_t bind_port = 0;
-	int fd = create_bound_udp(wan_ip, wan_dev, local_port, &bind_port);
+	int fd = create_bound_udp(wan_ip, wan_dev, local_port);
 	if (fd < 0) {
 		print_result(0, server, server_port, ip1_str, NULL, 0, mapping_behavior, filtering_behavior, "BindFailed",
 		             "无法绑定 WAN 出口 UDP 套接字", "无法绑定 WAN 出口 UDP 套接字");
@@ -754,11 +746,33 @@ int main(int argc, char **argv) {
 	inet_ntop(AF_INET, &result_bind.mapped.ip, pub_str, sizeof(pub_str));
 
 	/* Detect a direct public socket address before requiring OTHER-ADDRESS. */
-	struct in_addr wan_in;
-	/* Direct Mapping */
-	if (wan_ip && wan_ip[0] && inet_pton(AF_INET, wan_ip, &wan_in) == 1 &&
-	    result_bind.mapped.ip == wan_in.s_addr && result_bind.mapped.port == bind_port) {
+	struct sockaddr_in server_addr, local_addr;
+	socklen_t local_len = sizeof(local_addr);
+	memset(&server_addr, 0, sizeof(server_addr));
+	server_addr.sin_family = AF_INET;
+	server_addr.sin_addr.s_addr = ip1;
+	server_addr.sin_port = htons(server_port);
+	memset(&local_addr, 0, sizeof(local_addr));
+	if (connect(fd, (struct sockaddr *)&server_addr, sizeof(server_addr)) < 0 ||
+	    getsockname(fd, (struct sockaddr *)&local_addr, &local_len) < 0) {
+		close(fd);
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, mapping_behavior, filtering_behavior, "SocketFailed",
+		             "无法取得本地 UDP 地址", "getsockname/connect failed");
+		return 1;
+	}
+
+	if (result_bind.mapped.ip == local_addr.sin_addr.s_addr &&
+	    result_bind.mapped.port == ntohs(local_addr.sin_port))
 		mapping_behavior = MAPPING_BEHAVIOR_DIRECT;
+
+	struct sockaddr disconnect_addr;
+	memset(&disconnect_addr, 0, sizeof(disconnect_addr));
+	disconnect_addr.sa_family = AF_UNSPEC;
+	if (connect(fd, &disconnect_addr, sizeof(disconnect_addr)) < 0) {
+		close(fd);
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, mapping_behavior, filtering_behavior, "SocketFailed",
+		             "无法解除 UDP socket 的连接状态", "connect(AF_UNSPEC) failed");
+		return 1;
 	}
 
 	/* OTHER-ADDRESS is required for NAT mapping/filtering behavior tests. */
