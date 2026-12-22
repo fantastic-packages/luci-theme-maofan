@@ -732,7 +732,7 @@ int main(int argc, char **argv) {
 		return 1;
 	}
 
-	/* Binding Test: => [MAPPED-ADDRESS, OTHER-ADDRESS] */
+	/* Test I: Binding Test: => [MAPPED-ADDRESS, OTHER-ADDRESS] */
 	stun_resp_t result_bind;
 	stun_request_status_t status_bind = stun_request(fd, ip1, server_port, 0, 0, ip1, server_port, timeout_ms, &result_bind);
 	if (status_bind != STUN_REQ_OK) {
@@ -766,9 +766,9 @@ int main(int argc, char **argv) {
 	 */
 	/* Filtering Behavior Test */
 	filtering_behavior_t filtering_behavior;
+	/* Filtering Test II: CHANGE-REQUEST IP + Port (0x06) */
 	stun_resp_t result_filter;
 	stun_request_status_t status_filter = stun_request(fd, ip1, server_port, 0x06, 0, result_bind.other.ip, result_bind.other.port, timeout_ms, &result_filter);
-	/* CHANGE-REQUEST IP + Port (0x06) */
 	if (status_filter == STUN_REQ_OK) {
 		filtering_behavior = FILTERING_BEHAVIOR_ENDPOINT_INDEPENDENT;
 	} else if (status_filter != STUN_REQ_TIMEOUT) {
@@ -776,8 +776,8 @@ int main(int argc, char **argv) {
 		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
 		             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 		return 1;
-	/* CHANGE-REQUEST Port (0x02) */
 	} else {
+		/* Filtering Test III: CHANGE-REQUEST Port (0x02) */
 		stun_resp_t result_filter2;
 		stun_request_status_t status_filter2 = stun_request(fd, ip1, server_port, 0x02, 0, ip1, result_bind.other.port, timeout_ms, &result_filter2);
 		if (status_filter2 == STUN_REQ_OK) {

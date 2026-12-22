@@ -15,7 +15,7 @@ define Package/maofan-stun
 endef
 
 define Package/maofan-stun/description
-  Lightweight standalone C RFC 5780 dual-socket STUN NAT classifier
+  Lightweight standalone C RFC 5780 STUN NAT classifier
   used by MaoFan OpenWrt dashboard (luci-app-maofan / maofan-data).
 endef
 
