@@ -275,7 +275,12 @@ static int query_dns_a_direct(const char *domain, const char *dns_ip,
 	uint8_t rx[1500];
 	ssize_t rxlen = -1;
 	for (int attempt = 0; attempt < 2; attempt++) {
-		(void)sendto(fd, pkt, pos, 0, (struct sockaddr *)&dest, sizeof(dest));
+		ssize_t sent;
+		do {
+			sent = sendto(fd, pkt, pos, 0, (struct sockaddr *)&dest, sizeof(dest));
+		} while (sent < 0 && errno == EINTR);
+		if (sent != (ssize_t)pos) continue;
+
 		struct pollfd pfd = { .fd = fd, .events = POLLIN };
 		int pr = poll(&pfd, 1, timeout_ms > 1200 ? 1200 : timeout_ms);
 		if (pr <= 0 || !(pfd.revents & POLLIN)) continue;
@@ -286,20 +291,21 @@ static int query_dns_a_direct(const char *domain, const char *dns_ip,
 		if (rx[0] != pkt[0] || rx[1] != pkt[1]) continue;
 		if (from.sin_addr.s_addr != dest.sin_addr.s_addr || ntohs(from.sin_port) != 53)
 			continue;
+		if (!(rx[2] & 0x80) || (rx[2] & 0x7A) || (rx[3] & 0x4F) ||
+		    rd16(rx + 4) != 1)
+			continue;
 		rxlen = n;
 		break;
 	}
 	close(fd);
 	if (rxlen < 12) return 0;
 
-	uint16_t qd = rd16(rx + 4);
 	uint16_t an = rd16(rx + 6);
-	int cur = 12;
-	for (uint16_t i = 0; i < qd; i++) {
-		cur = dns_skip_name(rx, (size_t)rxlen, (size_t)cur);
-		if (cur < 0 || cur + 4 > rxlen) return 0;
-		cur += 4;
-	}
+	int cur = dns_skip_name(rx, (size_t)rxlen, 12);
+	if (cur < 0 || cur + 4 > rxlen ||
+	    rd16(rx + cur) != 1 || rd16(rx + cur + 2) != 1)
+		return 0;
+	cur += 4;
 	for (uint16_t i = 0; i < an; i++) {
 		cur = dns_skip_name(rx, (size_t)rxlen, (size_t)cur);
 		if (cur < 0 || cur + 10 > rxlen) return 0;
@@ -435,7 +441,7 @@ static int parse_stun_resp(const uint8_t *buf, size_t len, const uint8_t tid[12]
  *   1: changed IP & port (from_ip != expect_ip && from_port != expect_port)
  *   2: same IP, different port (from_ip == expect_ip && from_port != expect_port)
  */
-/* NOTE: local poll/recv errors are still collapsed into timeout/invalid-response outcomes. */
+/* NOTE: sendto/poll/recv errors are still collapsed into timeout/invalid-response outcomes. */
 static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
                         uint8_t change_flags, int match_mode,
                         uint32_t expect_ip, uint16_t expect_port,
@@ -506,10 +512,16 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 					continue;
 				break;
 			}
-			if (n < 20 || rd16(rx) != STUN_BINDING_RESP ||
-			    rd32(rx + 4) != STUN_MAGIC_COOKIE ||
+			if (n < 20 || rd32(rx + 4) != STUN_MAGIC_COOKIE ||
 			    memcmp(rx + 8, tid, sizeof(tid)) != 0)
 				continue;
+			if (rd16(rx) != STUN_BINDING_RESP) {
+				if (from.sin_addr.s_addr != dest_ip || ntohs(from.sin_port) != dest_port) {
+					from_unexpected = 1;
+					continue;
+				}
+				return STUN_REQ_PARSE_FAILED;
+			}
 
 			uint32_t fip = from.sin_addr.s_addr;
 			uint16_t fport = ntohs(from.sin_port);
