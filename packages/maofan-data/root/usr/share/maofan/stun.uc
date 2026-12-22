@@ -162,6 +162,7 @@ function probe_via_binary(target_host, target_port, wan_ip, wan_dev, wan_status)
 }
 
 function legacy_nat_type(mapping, filtering) {
+	if (mapping == 'Direct') return 'open';
 	if (mapping != 'EndpointIndependent')
 		return mapping == 'Unknown' ? 'unknown' : 'symmetric';
 	switch (filtering) {
