@@ -639,6 +639,20 @@ static void print_result(int ok, const char *server, uint16_t port,
 	printf("}\n");
 }
 
+static int parse_port(const char *s, uint16_t *port, int allow_zero) {
+	char *end = NULL;
+	unsigned long value;
+	if (!s || !*s) return 0;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+		if (*p < '0' || *p > '9') return 0;
+	errno = 0;
+	value = strtoul(s, &end, 10);
+	if (errno || !end || *end || value > 65535 || (!allow_zero && value == 0))
+		return 0;
+	*port = (uint16_t)value;
+	return 1;
+}
+
 static const char *maofan_stun_help(void) {
 	const char *help =
 		"Usage:\n"
@@ -682,16 +696,45 @@ int main(int argc, char **argv) {
 	int opt;
 	while ((opt = getopt_long(argc, argv, "b:i:l:a:d:t:VH", long_options, NULL)) != -1) {
 		switch (opt) {
-			case 'b': wan_ip = optarg; break;
-			case 'i': wan_dev = optarg; break;
-			case 'l': {
-				local_port = (uint16_t)atoi(optarg);
+			case 'b': {
+				struct in_addr addr;
+				if (inet_pton(AF_INET, optarg, &addr) != 1) {
+					fprintf(stderr, "Invalid WAN IPv4 address: %s\n", optarg);
+					return 2;
+				}
+				wan_ip = optarg;
 				break;
 			}
-			case 'a': overwrite_ip = optarg; break;
-			case 'd':
-				if (dns_count < 4) dns_list[dns_count++] = optarg;
+			case 'i': wan_dev = optarg; break;
+			case 'l': {
+				if (!parse_port(optarg, &local_port, 1)) {
+					fprintf(stderr, "Invalid local port: %s\n", optarg);
+					return 2;
+				}
 				break;
+			}
+			case 'a': {
+				struct in_addr addr;
+				if (inet_pton(AF_INET, optarg, &addr) != 1) {
+					fprintf(stderr, "Invalid STUN server IPv4 override: %s\n", optarg);
+					return 2;
+				}
+				overwrite_ip = optarg;
+				break;
+			}
+			case 'd': {
+				struct in_addr addr;
+				if (dns_count == 4) {
+					fprintf(stderr, "Too many DNS servers (maximum 4)\n");
+					return 2;
+				}
+				if (inet_pton(AF_INET, optarg, &addr) != 1) {
+					fprintf(stderr, "Invalid DNS server IPv4 address: %s\n", optarg);
+					return 2;
+				}
+				dns_list[dns_count++] = optarg;
+				break;
+			}
 			case 't':
 				timeout_ms = atoi(optarg);
 				if (timeout_ms < 300) timeout_ms = 300;
@@ -709,14 +752,20 @@ int main(int argc, char **argv) {
 		}
 	}
 
+	if (argc - optind > 2) {
+		fprintf(stderr, "Too many positional arguments\n");
+		return 2;
+	}
 	switch (argc - optind) {
 		case 1:
 			server = argv[optind];
 			break;
 		case 2:
 			server = argv[optind];
-			server_port = (uint16_t)atoi(argv[optind + 1]);
-			if (!server_port) server_port = 3478;
+			if (!parse_port(argv[optind + 1], &server_port, 0)) {
+				fprintf(stderr, "Invalid server port: %s\n", argv[optind + 1]);
+				return 2;
+			}
 			break;
 	}
 
