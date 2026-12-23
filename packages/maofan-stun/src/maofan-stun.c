@@ -27,7 +27,7 @@
 
 #define MAOFAN_STUN_VER "1.3.1"
 #define STUN_MAX_REQUESTS 7
-#define STUN_RM 16
+#define STUN_RM           16
 #define STUN_MAGIC_COOKIE 0x2112A442u
 #define STUN_BINDING_REQ  0x0001u
 #define STUN_BINDING_RESP 0x0101u
@@ -35,7 +35,7 @@
 #define ATTR_CHANGE_REQ   0x0003u
 #define ATTR_CHANGED_ADDR 0x0005u
 #define ATTR_XOR_MAPPED   0x0020u
-#define ATTR_RESPONSE_ORIGIN 0x802Bu
+#define ATTR_RESP_ORIGIN  0x802Bu
 #define ATTR_OTHER_ADDR   0x802Cu
 
 typedef struct {
@@ -399,6 +399,7 @@ static int parse_addr_attr(const uint8_t *v, uint16_t len, int is_xor, addr4_t *
 
 /* NOTE: Error Responses (including 420) are not decoded; they currently count as invalid responses. */
 /* NOTE: XOR-MAPPED-ADDRESS is not yet mandatory-validated; legacy MAPPED-ADDRESS fallback is retained. */
+/* NOTE: OTHER-ADDRESS is not yet mandatory-validated; legacy CHANGED-ADDRESS fallback is retained. */
 static int parse_stun_resp(const uint8_t *buf, size_t len, const uint8_t tid[12], stun_resp_t *out) {
 	memset(out, 0, sizeof(*out));
 	if (len < 20) return 0;
@@ -421,7 +422,7 @@ static int parse_stun_resp(const uint8_t *buf, size_t len, const uint8_t tid[12]
 		if (t < 0x8000 &&
 		    t != ATTR_XOR_MAPPED && t != ATTR_MAPPED_ADDR &&
 		    t != ATTR_OTHER_ADDR && t != ATTR_CHANGED_ADDR &&
-		    t != ATTR_RESPONSE_ORIGIN)
+		    t != ATTR_RESP_ORIGIN)
 			return 0;
 		addr4_t a;
 		memset(&a, 0, sizeof(a));
@@ -433,7 +434,7 @@ static int parse_stun_resp(const uint8_t *buf, size_t len, const uint8_t tid[12]
 			if (parse_addr_attr(buf + i, n, 0, &a)) out->other = a;
 		} else if (t == ATTR_CHANGED_ADDR && !out->other.valid) {
 			if (parse_addr_attr(buf + i, n, 0, &a)) out->other = a;
-		} else if (t == ATTR_RESPONSE_ORIGIN) {
+		} else if (t == ATTR_RESP_ORIGIN) {
 			if (!parse_addr_attr(buf + i, n, 0, &a)) return 0;
 			out->response_origin = a;
 		}
@@ -556,6 +557,7 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 			}
 			from_unexpected = 0;
 
+			/* NOTE: RESPONSE-ORIGIN is currently allowed to be missing; it is compared only if present. */
 			if (parse_stun_resp(rx, (size_t)n, tid, out) &&
 			    (!out->response_origin.valid ||
 			     (out->response_origin.ip == fip &&
@@ -922,7 +924,7 @@ int main(int argc, char **argv) {
 		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, mapping_behavior, filtering_behavior, "UnsupportedServer",
 		             "已获取公网 IPv4；服务器未返回完整探测所需的替代地址",
 		             "服务器未返回 OTHER-ADDRESS/CHANGED-ADDRESS");
-		return 0;
+		return 1;
 	}
 
 	/*
