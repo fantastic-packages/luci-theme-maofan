@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #define MAOFAN_STUN_VER "1.3.1"
+#define STUN_MAX_REQUESTS 7
 #define STUN_MAGIC_COOKIE 0x2112A442u
 #define STUN_BINDING_REQ  0x0001u
 #define STUN_BINDING_RESP 0x0101u
@@ -370,7 +371,7 @@ static int resolve_host(const char *host, const char *overwrite_ip,
 }
 
 static int parse_addr_attr(const uint8_t *v, uint16_t len, int is_xor, addr4_t *out) {
-	if (len != 8 || v[1] != 1) return 0;
+	if (len != 8 || v[0] != 0 || v[1] != 1) return 0;
 	uint16_t port = rd16(v + 2);
 	uint32_t ip_h = rd32(v + 4);
 	if (is_xor) {
@@ -408,7 +409,9 @@ static int parse_stun_resp(const uint8_t *buf, size_t len, const uint8_t tid[12]
 			if (parse_addr_attr(buf + i, n, 1, &a)) out->mapped = a;
 		} else if (t == ATTR_MAPPED_ADDR && !out->mapped.valid) {
 			if (parse_addr_attr(buf + i, n, 0, &a)) out->mapped = a;
-		} else if (t == ATTR_OTHER_ADDR || t == ATTR_CHANGED_ADDR) {
+		} else if (t == ATTR_OTHER_ADDR) {
+			if (parse_addr_attr(buf + i, n, 0, &a)) out->other = a;
+		} else if (t == ATTR_CHANGED_ADDR && !out->other.valid) {
 			if (parse_addr_attr(buf + i, n, 0, &a)) out->other = a;
 		} else if (t == ATTR_RESPONSE_ORIGIN) {
 			if (!parse_addr_attr(buf + i, n, 0, &a)) return 0;
@@ -435,6 +438,7 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 	if (!fill_random(tid, sizeof(tid))) return STUN_REQ_PARSE_FAILED;
 
 	size_t attr_len = change_flags ? 8 : 0;
+	size_t request_len = 20 + attr_len;
 	wr16(pkt + 0, STUN_BINDING_REQ);
 	wr16(pkt + 2, (uint16_t)attr_len);
 	wr32(pkt + 4, STUN_MAGIC_COOKIE);
@@ -458,17 +462,34 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 	int parse_failed = 0;
 
 	uint8_t rx[2048];
-	for (int attempt = 0; attempt < 2; attempt++) {
-		if (sendto(fd, pkt, 20 + attr_len, 0, (struct sockaddr *)&dest, sizeof(dest)) < 0)
-			return STUN_REQ_TIMEOUT;
-		for (int k = 0; k < 4; k++) {
+	for (int attempt = 0; attempt < STUN_MAX_REQUESTS; attempt++) {
+		ssize_t sent;
+		do {
+			sent = sendto(fd, pkt, request_len, 0, (struct sockaddr *)&dest, sizeof(dest));
+		} while (sent < 0 && errno == EINTR);
+		if (sent != (ssize_t)request_len) return STUN_REQ_TIMEOUT;
+
+		for (;;) {
 			struct pollfd pfd = { .fd = fd, .events = POLLIN };
 			int pr = poll(&pfd, 1, timeout_ms);
-			if (pr <= 0 || !(pfd.revents & POLLIN)) break;
+			if (pr < 0) {
+				if (errno == EINTR) continue;
+				break;
+			}
+			if (pr == 0 || !(pfd.revents & POLLIN)) break;
+
 			struct sockaddr_in from;
 			socklen_t flen = sizeof(from);
 			ssize_t n = recvfrom(fd, rx, sizeof(rx), 0, (struct sockaddr *)&from, &flen);
-			if (n < 20) continue;
+			if (n < 0) {
+				if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+					continue;
+				break;
+			}
+			if (n < 20 || rd16(rx) != STUN_BINDING_RESP ||
+			    rd32(rx + 4) != STUN_MAGIC_COOKIE ||
+			    memcmp(rx + 8, tid, sizeof(tid)) != 0)
+				continue;
 
 			uint32_t fip = from.sin_addr.s_addr;
 			uint16_t fport = ntohs(from.sin_port);
@@ -491,6 +512,8 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 						continue;
 					}
 					break;
+				default:
+					return STUN_REQ_PARSE_FAILED;
 			}
 			from_unexpected = 0;
 
@@ -677,7 +700,7 @@ static const char *maofan_stun_help(void) {
 		" -a <addr>            override the STUN server IPv4 address\n"
 		" -d <addr>            DNS server IPv4 address (repeatable, max 4)\n"
 		"                       (default: 223.5.5.5, 119.29.29.29)\n"
-		" -t <milliseconds>    request timeout (300-5000 ms, default: 1500)\n"
+		" -t <milliseconds>    initial RTO (500-5000 ms, default: 1500)\n"
 		" -V                   show version\n"
 		" -H, --help           display this help and exit\n"
 		"\n"
@@ -747,11 +770,15 @@ int main(int argc, char **argv) {
 				dns_list[dns_count++] = optarg;
 				break;
 			}
-			case 't':
-				timeout_ms = atoi(optarg);
-				if (timeout_ms < 300) timeout_ms = 300;
-				if (timeout_ms > 5000) timeout_ms = 5000;
+			case 't': {
+				uint16_t rto;
+				if (!parse_port(optarg, &rto, 0) || rto < 500 || rto > 5000) {
+					fprintf(stderr, "Invalid initial RTO: %s\n", optarg);
+					return 2;
+				}
+				timeout_ms = rto;
 				break;
+			}
 			case 'V':
 				printf("maofan-stun %s\n", MAOFAN_STUN_VER);
 				return 0;
