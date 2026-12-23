@@ -397,7 +397,6 @@ static int parse_addr_attr(const uint8_t *v, uint16_t len, int is_xor, addr4_t *
 	return 1;
 }
 
-/* RFC 8489: unknown comprehension-required attributes are rejected; optional ones are ignored. */
 /* NOTE: Error Responses (including 420) are not decoded; they currently count as invalid responses. */
 /* NOTE: XOR-MAPPED-ADDRESS is not yet mandatory-validated; legacy MAPPED-ADDRESS fallback is retained. */
 static int parse_stun_resp(const uint8_t *buf, size_t len, const uint8_t tid[12], stun_resp_t *out) {
@@ -416,6 +415,14 @@ static int parse_stun_resp(const uint8_t *buf, size_t len, const uint8_t tid[12]
 		i += 4;
 		size_t padded = ((size_t)n + 3) & ~(size_t)3;
 		if (i + padded > end) return 0;
+		/* RFC 8489: unknown comprehension-required attributes
+		 * are rejected; optional ones are ignored.
+		 */
+		if (t < 0x8000 &&
+		    t != ATTR_XOR_MAPPED && t != ATTR_MAPPED_ADDR &&
+		    t != ATTR_OTHER_ADDR && t != ATTR_CHANGED_ADDR &&
+		    t != ATTR_RESPONSE_ORIGIN)
+			return 0;
 		addr4_t a;
 		memset(&a, 0, sizeof(a));
 		if (t == ATTR_XOR_MAPPED) {
