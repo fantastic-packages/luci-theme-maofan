@@ -147,6 +147,7 @@ static int fill_random(uint8_t *buf, size_t n) {
 			if (errno == ENOSYS) break; // 老内核不支持 getrandom，走下面兜底
 			return 0;
 		}
+		if (r == 0) return 0;
 		got += (size_t)r;
 	}
 	if (got == n) return 1;
@@ -219,16 +220,67 @@ static int create_bound_udp(const char *wan_ip, const char *wan_dev,
 	return fd;
 }
 
-static int dns_skip_name(const uint8_t *buf, size_t len, size_t off) {
-	int jumps = 0;
-	while (off < len && jumps < 16) {
-		uint8_t b = buf[off];
-		if (b == 0) return (int)(off + 1);
-		if ((b & 0xC0) == 0xC0) return (int)(off + 2);
-		off += (size_t)b + 1;
-		jumps++;
+static int dns_decode_name(const uint8_t *buf, size_t len, size_t off,
+                           uint8_t *out, size_t *out_len) {
+	size_t pos = off, end = 0, expanded = 0, hops = 0;
+	int jumped = 0;
+
+	if (!buf || !out_len || off >= len) return -1;
+
+	for (;;) {
+		if (pos >= len) return -1;
+		uint8_t label = buf[pos];
+
+		if ((label & 0xC0) == 0xC0) {
+			if (pos + 1 >= len) return -1;
+			size_t target = ((size_t)(label & 0x3F) << 8) | buf[pos + 1];
+			if (target >= len || ++hops > len / 2 + 1) return -1;
+			if (!jumped) {
+				end = pos + 2;
+				jumped = 1;
+			}
+			pos = target;
+			continue;
+		}
+		if (label & 0xC0) return -1;
+
+		pos++;
+		if (label == 0) {
+			if (expanded >= 255) return -1;
+			if (out) out[expanded] = 0;
+			expanded++;
+			if (!jumped) end = pos;
+			*out_len = expanded;
+			return (int)end;
+		}
+
+		if ((size_t)label > len - pos || expanded + 1 + label > 255)
+			return -1;
+		if (out) {
+			out[expanded] = label;
+			memcpy(out + expanded + 1, buf + pos, label);
+		}
+		expanded += 1 + label;
+		pos += label;
 	}
-	return -1;
+}
+
+static int dns_skip_name(const uint8_t *buf, size_t len, size_t off) {
+	size_t name_len;
+	return dns_decode_name(buf, len, off, NULL, &name_len);
+}
+
+static int dns_name_equal(const uint8_t *a, size_t a_len,
+                          const uint8_t *b, size_t b_len) {
+	if (!a || !b || a_len != b_len) return 0;
+
+	for (size_t i = 0; i < a_len; i++) {
+		uint8_t ac = a[i], bc = b[i];
+		if (ac >= 'A' && ac <= 'Z') ac = (uint8_t)(ac + ('a' - 'A'));
+		if (bc >= 'A' && bc <= 'Z') bc = (uint8_t)(bc + ('a' - 'A'));
+		if (ac != bc) return 0;
+	}
+	return 1;
 }
 
 static int query_dns_a_direct(const char *domain, const char *dns_ip,
@@ -253,22 +305,32 @@ static int query_dns_a_direct(const char *domain, const char *dns_ip,
 	pkt[2] = 0x01; /* RD */
 	pkt[5] = 0x01; /* QDCOUNT = 1 */
 
+	if (!domain || !*domain) {
+		close(fd);
+		return 0;
+	}
+
 	size_t pos = 12;
+	size_t wire_name_len = 1; /* Include the terminating root label. */
 	const char *p = domain;
 	while (*p) {
 		const char *dot = strchr(p, '.');
 		size_t llen = dot ? (size_t)(dot - p) : strlen(p);
-		if (llen == 0 || llen > 63 || pos + 1 + llen + 5 >= sizeof(pkt)) {
+		if (llen == 0 || llen > 63 ||
+		    wire_name_len + 1 + llen > 255 ||
+		    pos + 1 + llen + 1 + 4 > sizeof(pkt)) {
 			close(fd);
 			return 0;
 		}
 		pkt[pos++] = (uint8_t)llen;
 		memcpy(pkt + pos, p, llen);
 		pos += llen;
+		wire_name_len += 1 + llen;
 		if (!dot) break;
 		p = dot + 1;
 	}
 	pkt[pos++] = 0;
+	size_t qname_len = pos - 12;
 	wr16(pkt + pos, 1); pos += 2; /* QTYPE A */
 	wr16(pkt + pos, 1); pos += 2; /* QCLASS IN */
 
@@ -301,8 +363,13 @@ static int query_dns_a_direct(const char *domain, const char *dns_ip,
 	if (rxlen < 12) return 0;
 
 	uint16_t an = rd16(rx + 6);
-	int cur = dns_skip_name(rx, (size_t)rxlen, 12);
-	if (cur < 0 || cur + 4 > rxlen ||
+	uint8_t response_qname[255];
+	size_t response_qname_len = 0;
+	int cur = dns_decode_name(rx, (size_t)rxlen, 12,
+	                          response_qname, &response_qname_len);
+	if (cur < 0 ||
+	    !dns_name_equal(response_qname, response_qname_len, pkt + 12, qname_len) ||
+	    (size_t)cur + 4 > (size_t)rxlen ||
 	    rd16(rx + cur) != 1 || rd16(rx + cur + 2) != 1)
 		return 0;
 	cur += 4;
