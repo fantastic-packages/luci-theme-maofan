@@ -14,10 +14,12 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <time.h>
@@ -123,23 +125,32 @@ static int is_public4(uint32_t ip_net) {
 	return 1;
 }
 
-static void fill_random(uint8_t *buf, size_t n) {
-	int fd = open("/dev/urandom", O_RDONLY);
-	if (fd >= 0) {
-		size_t got = 0;
-		while (got < n) {
-			ssize_t r = read(fd, buf + got, n - got);
-			if (r <= 0) break;
-			got += (size_t)r;
+static int fill_random(uint8_t *buf, size_t n) {
+	if (n == 0) return 1;
+	if (!buf) return 0;
+
+	size_t got = 0;
+	while (got < n) {
+		ssize_t r = getrandom(buf + got, n - got, 0);
+		if (r < 0) {
+			if (errno == EINTR) continue;
+			if (errno == ENOSYS) break; // 老内核不支持 getrandom，走下面兜底
+			return 0;
 		}
-		close(fd);
-		if (got == n) return;
+		got += (size_t)r;
 	}
-	uint32_t seed = (uint32_t)time(NULL) ^ (uint32_t)getpid();
-	for (size_t i = 0; i < n; i++) {
-		seed = seed * 1103515245u + 12345u;
-		buf[i] = (uint8_t)((seed >> 16) & 0xFF);
+	if (got == n) return 1;
+
+	int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return 0;
+	while (got < n) {
+		ssize_t r = read(fd, buf + got, n - got);
+		if (r < 0 && errno == EINTR) continue;
+		if (r <= 0) break;
+		got += (size_t)r;
 	}
+	close(fd);
+	return got == n;
 }
 
 static void json_escape(const char *s) {
@@ -225,7 +236,10 @@ static int query_dns_a_direct(const char *domain, const char *dns_ip,
 
 	uint8_t pkt[512];
 	memset(pkt, 0, sizeof(pkt));
-	fill_random(pkt, 2);
+	if (!fill_random(pkt, 2)) {
+		close(fd);
+		return 0;
+	}
 	pkt[2] = 0x01; /* RD */
 	pkt[5] = 0x01; /* QDCOUNT = 1 */
 
@@ -408,7 +422,7 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
                         int timeout_ms, stun_resp_t *out) {
 	uint8_t pkt[32];
 	uint8_t tid[12];
-	fill_random(tid, sizeof(tid));
+	if (!fill_random(tid, sizeof(tid))) return STUN_REQ_PARSE_FAILED;
 
 	size_t attr_len = change_flags ? 8 : 0;
 	wr16(pkt + 0, STUN_BINDING_REQ);
