@@ -27,6 +27,7 @@
 #include <unistd.h>
 
 #define MAOFAN_STUN_VER "1.6.1"
+#define STUN_MAX_REQUESTS 7
 #define STUN_MAGIC_COOKIE 0x2112A442u
 #define STUN_BINDING_REQ  0x0001u
 #define STUN_BINDING_RESP 0x0101u
@@ -483,14 +484,14 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 	int parse_failed = 0;
 
 	uint8_t rx[2048];
-	for (int attempt = 0; attempt < 2; attempt++) {
+	for (int attempt = 0; attempt < STUN_MAX_REQUESTS; attempt++) {
 		ssize_t sent;
 		do {
 			sent = sendto(fd, pkt, request_len, 0, (struct sockaddr *)&dest, sizeof(dest));
 		} while (sent < 0 && errno == EINTR);
 		if (sent != (ssize_t)request_len) return STUN_REQ_TIMEOUT;
 
-		for (int k = 0; k < 4; k++) {
+		for (;;) {
 			struct pollfd pfd = { .fd = fd, .events = POLLIN };
 			int pr = poll(&pfd, 1, timeout_ms);
 			if (pr < 0) {
@@ -762,7 +763,7 @@ static const char *maofan_stun_help(void) {
 		" -a <addr>            override the STUN server IPv4 address\n"
 		" -d <addr>            DNS server IPv4 address (repeatable, max 4)\n"
 		"                       (default: 223.5.5.5, 119.29.29.29)\n"
-		" -t <milliseconds>    request timeout (300-5000 ms, default: 1500)\n"
+		" -t <milliseconds>    initial RTO (500-5000 ms, default: 1500)\n"
 		" -V                   show version\n"
 		" -H, --help           display this help and exit\n"
 		"\n"
@@ -832,11 +833,15 @@ int main(int argc, char **argv) {
 				dns_list[dns_count++] = optarg;
 				break;
 			}
-			case 't':
-				timeout_ms = atoi(optarg);
-				if (timeout_ms < 300) timeout_ms = 300;
-				if (timeout_ms > 5000) timeout_ms = 5000;
+			case 't': {
+				uint16_t rto;
+				if (!parse_port(optarg, &rto, 0) || rto < 500 || rto > 5000) {
+					fprintf(stderr, "Invalid initial RTO: %s\n", optarg);
+					return 2;
+				}
+				timeout_ms = rto;
 				break;
+			}
 			case 'V':
 				printf("maofan-stun %s\n", MAOFAN_STUN_VER);
 				return 0;
