@@ -1,5 +1,5 @@
 /*
- * maofan-stun: Minimal static RFC 5780 / RFC 3489 STUN NAT detector for OpenWrt.
+ * maofan-stun: Minimal static RFC 5780 STUN NAT detector for OpenWrt.
  * Zero external runtime dependencies, ~25 KB when statically linked with musl.
  *
  * Uses one UDP socket for both Mapping and Filtering tests. Filtering runs
@@ -14,12 +14,15 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/random.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -31,6 +34,7 @@
 #define ATTR_CHANGE_REQ   0x0003u
 #define ATTR_CHANGED_ADDR 0x0005u
 #define ATTR_XOR_MAPPED   0x0020u
+#define ATTR_RESP_ORIGIN  0x802Bu
 #define ATTR_OTHER_ADDR   0x802Cu
 
 typedef struct {
@@ -42,6 +46,8 @@ typedef struct {
 typedef struct {
 	addr4_t mapped;
 	addr4_t other;
+	addr4_t response_origin;
+	addr4_t local; /* destination address of the received STUN response from IP_PKTINFO */
 } stun_resp_t;
 
 typedef enum {
@@ -123,23 +129,32 @@ static int is_public4(uint32_t ip_net) {
 	return 1;
 }
 
-static void fill_random(uint8_t *buf, size_t n) {
-	int fd = open("/dev/urandom", O_RDONLY);
-	if (fd >= 0) {
-		size_t got = 0;
-		while (got < n) {
-			ssize_t r = read(fd, buf + got, n - got);
-			if (r <= 0) break;
-			got += (size_t)r;
+static int fill_random(uint8_t *buf, size_t n) {
+	if (n == 0) return 1;
+	if (!buf) return 0;
+
+	size_t got = 0;
+	while (got < n) {
+		ssize_t r = getrandom(buf + got, n - got, 0);
+		if (r < 0) {
+			if (errno == EINTR) continue;
+			if (errno == ENOSYS) break; // 老内核不支持 getrandom，走下面兜底
+			return 0;
 		}
-		close(fd);
-		if (got == n) return;
+		got += (size_t)r;
 	}
-	uint32_t seed = (uint32_t)time(NULL) ^ (uint32_t)getpid();
-	for (size_t i = 0; i < n; i++) {
-		seed = seed * 1103515245u + 12345u;
-		buf[i] = (uint8_t)((seed >> 16) & 0xFF);
+	if (got == n) return 1;
+
+	int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return 0;
+	while (got < n) {
+		ssize_t r = read(fd, buf + got, n - got);
+		if (r < 0 && errno == EINTR) continue;
+		if (r <= 0) break;
+		got += (size_t)r;
 	}
+	close(fd);
+	return got == n;
 }
 
 static void json_escape(const char *s) {
@@ -158,8 +173,19 @@ static void json_escape(const char *s) {
 	putchar('"');
 }
 
+static int enable_pktinfo(int fd) {
+#ifdef IP_PKTINFO
+	int enable = 1;
+	return setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &enable, sizeof(enable)) == 0;
+#else
+	(void)fd;
+	errno = ENOTSUP;
+	return 0;
+#endif
+}
+
 static int create_bound_udp(const char *wan_ip, const char *wan_dev,
-                            uint16_t local_port, uint16_t *out_local_port) {
+                            uint16_t local_port) {
 	int fd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (fd < 0) return -1;
 
@@ -195,13 +221,6 @@ static int create_bound_udp(const char *wan_ip, const char *wan_dev,
 		close(fd);
 		return -1;
 	}
-	if (out_local_port) {
-		socklen_t alen = sizeof(local);
-		if (getsockname(fd, (struct sockaddr *)&local, &alen) == 0)
-			*out_local_port = ntohs(local.sin_port);
-		else
-			*out_local_port = 0;
-	}
 	return fd;
 }
 
@@ -227,12 +246,15 @@ static int query_dns_a_direct(const char *domain, const char *dns_ip,
 	if (inet_pton(AF_INET, dns_ip, &dest.sin_addr) != 1)
 		return 0;
 
-	int fd = create_bound_udp(wan_ip, wan_dev, 0, NULL);
+	int fd = create_bound_udp(wan_ip, wan_dev, 0);
 	if (fd < 0) return 0;
 
 	uint8_t pkt[512];
 	memset(pkt, 0, sizeof(pkt));
-	fill_random(pkt, 2);
+	if (!fill_random(pkt, 2)) {
+		close(fd);
+		return 0;
+	}
 	pkt[2] = 0x01; /* RD */
 	pkt[5] = 0x01; /* QDCOUNT = 1 */
 
@@ -361,7 +383,7 @@ static int resolve_host(const char *host, const char *overwrite_ip,
 }
 
 static int parse_addr_attr(const uint8_t *v, uint16_t len, int is_xor, addr4_t *out) {
-	if (len != 8 || v[1] != 1) return 0;
+	if (len != 8 || v[0] != 0 || v[1] != 1) return 0;
 	uint16_t port = rd16(v + 2);
 	uint32_t ip_h = rd32(v + 4);
 	if (is_xor) {
@@ -374,6 +396,9 @@ static int parse_addr_attr(const uint8_t *v, uint16_t len, int is_xor, addr4_t *
 	return 1;
 }
 
+/* NOTE: Error Responses (including 420) are not decoded; they currently count as invalid responses. */
+/* NOTE: XOR-MAPPED-ADDRESS is not yet mandatory-validated; legacy MAPPED-ADDRESS fallback is retained. */
+/* NOTE: OTHER-ADDRESS is not yet mandatory-validated; legacy CHANGED-ADDRESS fallback is retained. */
 static int parse_stun_resp(const uint8_t *buf, size_t len, const uint8_t tid[12], stun_resp_t *out) {
 	memset(out, 0, sizeof(*out));
 	if (len < 20) return 0;
@@ -382,23 +407,37 @@ static int parse_stun_resp(const uint8_t *buf, size_t len, const uint8_t tid[12]
 	if (memcmp(buf + 8, tid, 12) != 0) return 0;
 	size_t msg_len = rd16(buf + 2);
 	size_t end = 20 + msg_len;
-	if (end > len) return 0;
+	if ((msg_len & 3) || end != len) return 0;
 
 	for (size_t i = 20; i + 4 <= end;) {
 		uint16_t t = rd16(buf + i);
 		uint16_t n = rd16(buf + i + 2);
 		i += 4;
-		if (i + n > end) return 0;
+		size_t padded = ((size_t)n + 3) & ~(size_t)3;
+		if (i + padded > end) return 0;
+		/* RFC 8489: unknown comprehension-required attributes
+		 * are rejected; optional ones are ignored.
+		 */
+		if (t < 0x8000 &&
+		    t != ATTR_XOR_MAPPED && t != ATTR_MAPPED_ADDR &&
+		    t != ATTR_OTHER_ADDR && t != ATTR_CHANGED_ADDR &&
+		    t != ATTR_RESP_ORIGIN)
+			return 0;
 		addr4_t a;
 		memset(&a, 0, sizeof(a));
 		if (t == ATTR_XOR_MAPPED) {
 			if (parse_addr_attr(buf + i, n, 1, &a)) out->mapped = a;
 		} else if (t == ATTR_MAPPED_ADDR && !out->mapped.valid) {
 			if (parse_addr_attr(buf + i, n, 0, &a)) out->mapped = a;
-		} else if (t == ATTR_OTHER_ADDR || t == ATTR_CHANGED_ADDR) {
+		} else if (t == ATTR_OTHER_ADDR) {
 			if (parse_addr_attr(buf + i, n, 0, &a)) out->other = a;
+		} else if (t == ATTR_CHANGED_ADDR && !out->other.valid) {
+			if (parse_addr_attr(buf + i, n, 0, &a)) out->other = a;
+		} else if (t == ATTR_RESP_ORIGIN) {
+			if (!parse_addr_attr(buf + i, n, 0, &a)) return 0;
+			out->response_origin = a;
 		}
-		i += n + ((4 - (n % 4)) % 4);
+		i += padded;
 	}
 	return out->mapped.valid;
 }
@@ -409,15 +448,17 @@ static int parse_stun_resp(const uint8_t *buf, size_t len, const uint8_t tid[12]
  *   1: changed IP & port (from_ip != expect_ip && from_port != expect_port)
  *   2: same IP, different port (from_ip == expect_ip && from_port != expect_port)
  */
+/* NOTE: local poll/recv errors are still collapsed into timeout/invalid-response outcomes. */
 static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
                         uint8_t change_flags, int match_mode,
                         uint32_t expect_ip, uint16_t expect_port,
                         int timeout_ms, stun_resp_t *out) {
 	uint8_t pkt[32];
 	uint8_t tid[12];
-	fill_random(tid, sizeof(tid));
+	if (!fill_random(tid, sizeof(tid))) return STUN_REQ_PARSE_FAILED;
 
 	size_t attr_len = change_flags ? 8 : 0;
+	size_t request_len = 20 + attr_len;
 	wr16(pkt + 0, STUN_BINDING_REQ);
 	wr16(pkt + 2, (uint16_t)attr_len);
 	wr32(pkt + 4, STUN_MAGIC_COOKIE);
@@ -442,15 +483,64 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 
 	uint8_t rx[2048];
 	for (int attempt = 0; attempt < 2; attempt++) {
-		(void)sendto(fd, pkt, 20 + attr_len, 0, (struct sockaddr *)&dest, sizeof(dest));
+		ssize_t sent;
+		do {
+			sent = sendto(fd, pkt, request_len, 0, (struct sockaddr *)&dest, sizeof(dest));
+		} while (sent < 0 && errno == EINTR);
+		if (sent != (ssize_t)request_len) return STUN_REQ_TIMEOUT;
+
 		for (int k = 0; k < 4; k++) {
 			struct pollfd pfd = { .fd = fd, .events = POLLIN };
 			int pr = poll(&pfd, 1, timeout_ms);
-			if (pr <= 0 || !(pfd.revents & POLLIN)) break;
+			if (pr < 0) {
+				if (errno == EINTR) continue;
+				break;
+			}
+			if (pr == 0 || !(pfd.revents & POLLIN)) break;
+
 			struct sockaddr_in from;
-			socklen_t flen = sizeof(from);
-			ssize_t n = recvfrom(fd, rx, sizeof(rx), 0, (struct sockaddr *)&from, &flen);
-			if (n < 20) continue;
+			struct iovec iov = { .iov_base = rx, .iov_len = sizeof(rx) };
+			union {
+				struct cmsghdr align;
+				char buf[CMSG_SPACE(sizeof(struct in_pktinfo))];
+			} control;
+			struct msghdr msg = {
+				.msg_name = &from,
+				.msg_namelen = sizeof(from),
+				.msg_iov = &iov,
+				.msg_iovlen = 1,
+				.msg_control = control.buf,
+				.msg_controllen = sizeof(control.buf)
+			};
+			ssize_t n = recvmsg(fd, &msg, 0);
+			if (n < 0) {
+				if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+					continue;
+				break;
+			}
+			if (n < 20 || rd16(rx) != STUN_BINDING_RESP ||
+			    rd32(rx + 4) != STUN_MAGIC_COOKIE ||
+			    memcmp(rx + 8, tid, sizeof(tid)) != 0)
+				continue;
+
+			uint32_t local_ip = 0;
+			int local_ip_valid = 0;
+#ifdef IP_PKTINFO
+			if (!(msg.msg_flags & MSG_CTRUNC)) {
+				for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg;
+				     cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+					if (cmsg->cmsg_level == IPPROTO_IP &&
+					    cmsg->cmsg_type == IP_PKTINFO &&
+					    cmsg->cmsg_len >= CMSG_LEN(sizeof(struct in_pktinfo))) {
+						const struct in_pktinfo *pktinfo =
+							(const struct in_pktinfo *)CMSG_DATA(cmsg);
+						local_ip = pktinfo->ipi_addr.s_addr;
+						local_ip_valid = (local_ip != htonl(INADDR_ANY));
+						break;
+					}
+				}
+			}
+#endif
 
 			uint32_t fip = from.sin_addr.s_addr;
 			uint16_t fport = ntohs(from.sin_port);
@@ -473,11 +563,24 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 						continue;
 					}
 					break;
+				default:
+					return STUN_REQ_PARSE_FAILED;
 			}
 			from_unexpected = 0;
 
-			if (parse_stun_resp(rx, (size_t)n, tid, out)) {
-				parse_failed = 0;
+			/* NOTE: RESPONSE-ORIGIN is currently allowed to be missing; it is compared only if present. */
+			if (parse_stun_resp(rx, (size_t)n, tid, out) &&
+			    (!out->response_origin.valid ||
+			     (out->response_origin.ip == fip &&
+			      out->response_origin.port == fport))) {
+				struct sockaddr_in local_addr;
+				socklen_t local_len = sizeof(local_addr);
+				if (getsockname(fd, (struct sockaddr *)&local_addr, &local_len) == 0) {
+					out->local.ip = local_ip_valid ? local_ip : local_addr.sin_addr.s_addr;
+					out->local.port = ntohs(local_addr.sin_port);
+					out->local.valid = out->local.ip != htonl(INADDR_ANY) &&
+					                   out->local.port != 0;
+				}
 				return STUN_REQ_OK;
 			}
 
@@ -632,6 +735,20 @@ static void print_result(int ok, const char *server, uint16_t port,
 	printf("}\n");
 }
 
+static int parse_port(const char *s, uint16_t *port, int allow_zero) {
+	char *end = NULL;
+	unsigned long value;
+	if (!s || !*s) return 0;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+		if (*p < '0' || *p > '9') return 0;
+	errno = 0;
+	value = strtoul(s, &end, 10);
+	if (errno || !end || *end || value > 65535 || (!allow_zero && value == 0))
+		return 0;
+	*port = (uint16_t)value;
+	return 1;
+}
+
 static const char *maofan_stun_help(void) {
 	const char *help =
 		"Usage:\n"
@@ -675,16 +792,45 @@ int main(int argc, char **argv) {
 	int opt;
 	while ((opt = getopt_long(argc, argv, "b:i:l:a:d:t:VH", long_options, NULL)) != -1) {
 		switch (opt) {
-			case 'b': wan_ip = optarg; break;
-			case 'i': wan_dev = optarg; break;
-			case 'l': {
-				local_port = (uint16_t)atoi(optarg);
+			case 'b': {
+				struct in_addr addr;
+				if (inet_pton(AF_INET, optarg, &addr) != 1) {
+					fprintf(stderr, "Invalid WAN IPv4 address: %s\n", optarg);
+					return 2;
+				}
+				wan_ip = optarg;
 				break;
 			}
-			case 'a': overwrite_ip = optarg; break;
-			case 'd':
-				if (dns_count < 4) dns_list[dns_count++] = optarg;
+			case 'i': wan_dev = optarg; break;
+			case 'l': {
+				if (!parse_port(optarg, &local_port, 1)) {
+					fprintf(stderr, "Invalid local port: %s\n", optarg);
+					return 2;
+				}
 				break;
+			}
+			case 'a': {
+				struct in_addr addr;
+				if (inet_pton(AF_INET, optarg, &addr) != 1) {
+					fprintf(stderr, "Invalid STUN server IPv4 override: %s\n", optarg);
+					return 2;
+				}
+				overwrite_ip = optarg;
+				break;
+			}
+			case 'd': {
+				struct in_addr addr;
+				if (dns_count == 4) {
+					fprintf(stderr, "Too many DNS servers (maximum 4)\n");
+					return 2;
+				}
+				if (inet_pton(AF_INET, optarg, &addr) != 1) {
+					fprintf(stderr, "Invalid DNS server IPv4 address: %s\n", optarg);
+					return 2;
+				}
+				dns_list[dns_count++] = optarg;
+				break;
+			}
 			case 't':
 				timeout_ms = atoi(optarg);
 				if (timeout_ms < 300) timeout_ms = 300;
@@ -702,21 +848,31 @@ int main(int argc, char **argv) {
 		}
 	}
 
+	if (argc - optind > 2) {
+		fprintf(stderr, "Too many positional arguments\n");
+		return 2;
+	}
 	switch (argc - optind) {
 		case 1:
 			server = argv[optind];
 			break;
 		case 2:
 			server = argv[optind];
-			server_port = (uint16_t)atoi(argv[optind + 1]);
-			if (!server_port) server_port = 3478;
+			if (!parse_port(argv[optind + 1], &server_port, 0)) {
+				fprintf(stderr, "Invalid server port: %s\n", argv[optind + 1]);
+				return 2;
+			}
 			break;
 	}
+
+	mapping_behavior_t mapping_behavior = MAPPING_BEHAVIOR_UNKNOWN;
+	filtering_behavior_t filtering_behavior = FILTERING_BEHAVIOR_UNKNOWN;
 
 	/* Resolve Server IPv4 Address */
 	uint32_t ip1 = 0;
 	if (!resolve_host(server, overwrite_ip, wan_ip, wan_dev, dns_list, dns_count, timeout_ms, &ip1)) {
-		print_result(0, server, server_port, NULL, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "DnsFailed",
+		print_result(0, server, server_port, NULL, NULL, 0,
+		             mapping_behavior, filtering_behavior, "DnsFailed",
 		             "STUN 服务器无可用 IPv4 解析", "STUN 服务器无可用 IPv4 解析");
 		return 1;
 	}
@@ -724,11 +880,18 @@ int main(int argc, char **argv) {
 	inet_ntop(AF_INET, &ip1, ip1_str, sizeof(ip1_str));
 
 	/* Use one UDP socket for Binding Test and both Mapping and Filtering Behavior Tests. */
-	uint16_t bind_port = 0;
-	int fd = create_bound_udp(wan_ip, wan_dev, local_port, &bind_port);
+	int fd = create_bound_udp(wan_ip, wan_dev, local_port);
 	if (fd < 0) {
-		print_result(0, server, server_port, ip1_str, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "BindFailed",
+		print_result(0, server, server_port, ip1_str, NULL, 0,
+		             mapping_behavior, filtering_behavior, "BindFailed",
 		             "无法绑定 WAN 出口 UDP 套接字", "无法绑定 WAN 出口 UDP 套接字");
+		return 1;
+	}
+	if (!enable_pktinfo(fd)) {
+		close(fd);
+		print_result(0, server, server_port, ip1_str, NULL, 0,
+		             mapping_behavior, filtering_behavior, "PktInfoFailed",
+		             "无法启用 UDP 目的地址信息", "无法设置 IP_PKTINFO");
 		return 1;
 	}
 
@@ -738,10 +901,12 @@ int main(int argc, char **argv) {
 	if (status_bind != STUN_REQ_OK) {
 		close(fd);
 		if (status_bind != STUN_REQ_TIMEOUT) {
-			print_result(0, server, server_port, ip1_str, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "UnsupportedServer",
+			print_result(0, server, server_port, ip1_str, NULL, 0,
+			             mapping_behavior, filtering_behavior, "UnsupportedServer",
 			             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 		} else {
-			print_result(0, server, server_port, ip1_str, NULL, 0, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "BindingFailed",
+			print_result(0, server, server_port, ip1_str, NULL, 0,
+			             mapping_behavior, filtering_behavior, "BindingFailed",
 			             "STUN 服务器无响应", "STUN 服务器无响应");
 		}
 		return 1;
@@ -750,13 +915,31 @@ int main(int argc, char **argv) {
 	char pub_str[INET_ADDRSTRLEN];
 	inet_ntop(AF_INET, &result_bind.mapped.ip, pub_str, sizeof(pub_str));
 
-	/* OTHER-ADDRESS check */
+	/* Detect Direct Mapping using the actual local destination address. */
+	if (!result_bind.local.valid) {
+		close(fd);
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+		             mapping_behavior, filtering_behavior, "LocalAddressUnavailable",
+		             "已获取公网 IPv4，但无法确定 UDP 套接字的本地 IPv4 地址",
+		             "无法获取 Binding Response 的 IP_PKTINFO");
+		return 1;
+	}
+
+	/* Direct Mapping */
+	if (result_bind.local.valid &&
+	    result_bind.mapped.ip == result_bind.local.ip &&
+	    result_bind.mapped.port == result_bind.local.port) {
+		mapping_behavior = MAPPING_BEHAVIOR_DIRECT;
+	}
+
+	/* OTHER-ADDRESS is required for NAT mapping/filtering behavior tests. */
 	if (!result_bind.other.valid || result_bind.other.ip == ip1 || result_bind.other.port == server_port) {
 		close(fd);
-		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNKNOWN, "UnsupportedServer",
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+		             mapping_behavior, filtering_behavior, "UnsupportedServer",
 		             "已获取公网 IPv4；服务器未返回完整探测所需的替代地址",
-		             "服务器未返回 OTHER-ADDRESS/CHANGED-ADDRESS");
-		return 0;
+		             "服务器未返回有效的 OTHER-ADDRESS/CHANGED-ADDRESS");
+		return 1;
 	}
 
 	/*
@@ -765,7 +948,6 @@ int main(int argc, char **argv) {
 	 * toward the alternate endpoint before the filtering behavior is tested.
 	 */
 	/* Filtering Behavior Test */
-	filtering_behavior_t filtering_behavior;
 	/* Filtering Test II: CHANGE-REQUEST IP + Port (0x06) */
 	stun_resp_t result_filter;
 	stun_request_status_t status_filter = stun_request(fd, ip1, server_port, 0x06, 0, result_bind.other.ip, result_bind.other.port, timeout_ms, &result_filter);
@@ -773,7 +955,8 @@ int main(int argc, char **argv) {
 		filtering_behavior = FILTERING_BEHAVIOR_ENDPOINT_INDEPENDENT;
 	} else if (status_filter != STUN_REQ_TIMEOUT) {
 		close(fd);
-		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+		             mapping_behavior, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
 		             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 		return 1;
 	} else {
@@ -784,11 +967,12 @@ int main(int argc, char **argv) {
 			filtering_behavior = FILTERING_BEHAVIOR_ADDRESS_DEPENDENT;
 		} else if (status_filter2 != STUN_REQ_TIMEOUT) {
 			close(fd);
-			print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, MAPPING_BEHAVIOR_UNKNOWN, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
+			print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+			             mapping_behavior, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
 			             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 			return 1;
-		/* Address and Port Dependent OR Unsupported Server */
 		} else {
+			/* A timeout cannot distinguish restrictive filtering from a server that ignores CHANGE-REQUEST. */
 			filtering_behavior = FILTERING_BEHAVIOR_ADDRESS_AND_PORT_DEPENDENT;
 		}
 	}
@@ -797,13 +981,7 @@ int main(int argc, char **argv) {
 	 * probe OTHER-ADDRESS after Filtering Tests are complete.
 	 */
 	/* Mapping Behavior Test */
-	mapping_behavior_t mapping_behavior;
-	struct in_addr wan_in;
-	/* Direct Mapping */
-	if (wan_ip && wan_ip[0] && inet_pton(AF_INET, wan_ip, &wan_in) == 1 &&
-	    result_bind.mapped.ip == wan_in.s_addr && result_bind.mapped.port == bind_port) {
-		mapping_behavior = MAPPING_BEHAVIOR_DIRECT;
-	} else {
+	if (mapping_behavior != MAPPING_BEHAVIOR_DIRECT) {
 		/* Mapping Test II: OTHER-ADDRESS, server_port */
 		stun_resp_t result_map;
 		stun_request_status_t status_map = stun_request(fd, result_bind.other.ip, server_port, 0, 0,
@@ -816,7 +994,7 @@ int main(int argc, char **argv) {
 				             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 			} else {
 				print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
-					         MAPPING_BEHAVIOR_FAIL, filtering_behavior, "BindingFailed",
+				             MAPPING_BEHAVIOR_FAIL, filtering_behavior, "BindingFailed",
 				             "STUN 备用地址无响应", "STUN 备用地址无响应");
 			}
 			return 1;
@@ -837,7 +1015,7 @@ int main(int argc, char **argv) {
 					             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 				} else {
 					print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
-						         MAPPING_BEHAVIOR_FAIL, filtering_behavior, "BindingFailed",
+					             MAPPING_BEHAVIOR_FAIL, filtering_behavior, "BindingFailed",
 					             "STUN 备用地址无响应", "STUN 备用地址无响应");
 				}
 				return 1;
@@ -856,6 +1034,7 @@ int main(int argc, char **argv) {
 	char note[512];
 	make_nat_note(mapping_behavior, filtering_behavior, note, sizeof(note));
 	print_result(1, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
-	             mapping_behavior, filtering_behavior, "Ok", note, NULL);
+	             mapping_behavior, filtering_behavior, "Ok",
+	             note, NULL);
 	return 0;
 }
