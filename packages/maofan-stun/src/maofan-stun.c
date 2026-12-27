@@ -20,6 +20,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -42,6 +43,7 @@ typedef struct {
 typedef struct {
 	addr4_t mapped;
 	addr4_t other;
+	addr4_t local; /* destination address of the received STUN response from IP_PKTINFO */
 } stun_resp_t;
 
 typedef enum {
@@ -158,8 +160,19 @@ static void json_escape(const char *s) {
 	putchar('"');
 }
 
+static int enable_pktinfo(int fd) {
+#ifdef IP_PKTINFO
+	int enable = 1;
+	return setsockopt(fd, IPPROTO_IP, IP_PKTINFO, &enable, sizeof(enable)) == 0;
+#else
+	(void)fd;
+	errno = ENOTSUP;
+	return 0;
+#endif
+}
+
 static int create_bound_udp(const char *wan_ip, const char *wan_dev,
-                            uint16_t local_port, uint16_t *out_local_port) {
+                            uint16_t local_port) {
 	int fd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (fd < 0) return -1;
 
@@ -195,13 +208,6 @@ static int create_bound_udp(const char *wan_ip, const char *wan_dev,
 		close(fd);
 		return -1;
 	}
-	if (out_local_port) {
-		socklen_t alen = sizeof(local);
-		if (getsockname(fd, (struct sockaddr *)&local, &alen) == 0)
-			*out_local_port = ntohs(local.sin_port);
-		else
-			*out_local_port = 0;
-	}
 	return fd;
 }
 
@@ -227,7 +233,7 @@ static int query_dns_a_direct(const char *domain, const char *dns_ip,
 	if (inet_pton(AF_INET, dns_ip, &dest.sin_addr) != 1)
 		return 0;
 
-	int fd = create_bound_udp(wan_ip, wan_dev, 0, NULL);
+	int fd = create_bound_udp(wan_ip, wan_dev, 0);
 	if (fd < 0) return 0;
 
 	uint8_t pkt[512];
@@ -448,9 +454,40 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 			int pr = poll(&pfd, 1, timeout_ms);
 			if (pr <= 0 || !(pfd.revents & POLLIN)) break;
 			struct sockaddr_in from;
-			socklen_t flen = sizeof(from);
-			ssize_t n = recvfrom(fd, rx, sizeof(rx), 0, (struct sockaddr *)&from, &flen);
+			struct iovec iov = { .iov_base = rx, .iov_len = sizeof(rx) };
+			union {
+				struct cmsghdr align;
+				char buf[CMSG_SPACE(sizeof(struct in_pktinfo))];
+			} control;
+			struct msghdr msg = {
+				.msg_name = &from,
+				.msg_namelen = sizeof(from),
+				.msg_iov = &iov,
+				.msg_iovlen = 1,
+				.msg_control = control.buf,
+				.msg_controllen = sizeof(control.buf)
+			};
+			ssize_t n = recvmsg(fd, &msg, 0);
 			if (n < 20) continue;
+
+			uint32_t local_ip = 0;
+			int local_ip_valid = 0;
+#ifdef IP_PKTINFO
+			if (!(msg.msg_flags & MSG_CTRUNC)) {
+				for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg); cmsg;
+				     cmsg = CMSG_NXTHDR(&msg, cmsg)) {
+					if (cmsg->cmsg_level == IPPROTO_IP &&
+					    cmsg->cmsg_type == IP_PKTINFO &&
+					    cmsg->cmsg_len >= CMSG_LEN(sizeof(struct in_pktinfo))) {
+						const struct in_pktinfo *pktinfo =
+							(const struct in_pktinfo *)CMSG_DATA(cmsg);
+						local_ip = pktinfo->ipi_addr.s_addr;
+						local_ip_valid = (local_ip != htonl(INADDR_ANY));
+						break;
+					}
+				}
+			}
+#endif
 
 			uint32_t fip = from.sin_addr.s_addr;
 			uint16_t fport = ntohs(from.sin_port);
@@ -477,6 +514,14 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 			from_unexpected = 0;
 
 			if (parse_stun_resp(rx, (size_t)n, tid, out)) {
+				struct sockaddr_in local_addr;
+				socklen_t local_len = sizeof(local_addr);
+				if (getsockname(fd, (struct sockaddr *)&local_addr, &local_len) == 0) {
+					out->local.ip = local_ip_valid ? local_ip : local_addr.sin_addr.s_addr;
+					out->local.port = ntohs(local_addr.sin_port);
+					out->local.valid = out->local.ip != htonl(INADDR_ANY) &&
+					                   out->local.port != 0;
+				}
 				parse_failed = 0;
 				return STUN_REQ_OK;
 			}
@@ -727,11 +772,16 @@ int main(int argc, char **argv) {
 	inet_ntop(AF_INET, &ip1, ip1_str, sizeof(ip1_str));
 
 	/* Use one UDP socket for Binding Test and both Mapping and Filtering Behavior Tests. */
-	uint16_t bind_port = 0;
-	int fd = create_bound_udp(wan_ip, wan_dev, local_port, &bind_port);
+	int fd = create_bound_udp(wan_ip, wan_dev, local_port);
 	if (fd < 0) {
 		print_result(0, server, server_port, ip1_str, NULL, 0, mapping_behavior, filtering_behavior, "BindFailed",
 		             "无法绑定 WAN 出口 UDP 套接字", "无法绑定 WAN 出口 UDP 套接字");
+		return 1;
+	}
+	if (!enable_pktinfo(fd)) {
+		close(fd);
+		print_result(0, server, server_port, ip1_str, NULL, 0, mapping_behavior, filtering_behavior, "PktInfoFailed",
+		             "无法启用 UDP 目的地址信息", "无法设置 IP_PKTINFO");
 		return 1;
 	}
 
@@ -753,11 +803,20 @@ int main(int argc, char **argv) {
 	char pub_str[INET_ADDRSTRLEN];
 	inet_ntop(AF_INET, &result_bind.mapped.ip, pub_str, sizeof(pub_str));
 
-	/* Detect a direct public socket address before requiring OTHER-ADDRESS. */
-	struct in_addr wan_in;
+	/* Detect Direct Mapping using the actual local destination address. */
+	if (!result_bind.local.valid) {
+		close(fd);
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+		             mapping_behavior, filtering_behavior, "LocalAddressUnavailable",
+		             "已获取公网 IPv4，但无法确定 UDP 套接字的本地 IPv4 地址",
+		             "无法获取 Binding Response 的 IP_PKTINFO");
+		return 1;
+	}
+
 	/* Direct Mapping */
-	if (wan_ip && wan_ip[0] && inet_pton(AF_INET, wan_ip, &wan_in) == 1 &&
-	    result_bind.mapped.ip == wan_in.s_addr && result_bind.mapped.port == bind_port) {
+	if (result_bind.local.valid &&
+	    result_bind.mapped.ip == result_bind.local.ip &&
+	    result_bind.mapped.port == result_bind.local.port) {
 		mapping_behavior = MAPPING_BEHAVIOR_DIRECT;
 	}
 
