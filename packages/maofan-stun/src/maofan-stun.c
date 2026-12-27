@@ -365,13 +365,14 @@ static int resolve_host(const char *host, const char *overwrite_ip,
 	}
 
 	/* 2. Bypass Fake-IP via direct WAN UDP DNS queries */
-	const char *defaults[2] = { "223.5.5.5", "119.29.29.29" };
-	for (int i = 0; i < dns_count; i++) {
-		if (query_dns_a_direct(host, dns_list[i], wan_ip, wan_dev, timeout_ms, out_ip))
-			return 1;
-	}
-	for (int i = 0; i < 2; i++) {
-		if (query_dns_a_direct(host, defaults[i], wan_ip, wan_dev, timeout_ms, out_ip))
+	const char *defaults[] = { "223.5.5.5", "119.29.29.29" };
+	const char **servers = dns_count > 0 ? dns_list : defaults;
+	int server_count = dns_count > 0
+		? dns_count
+		: (int)(sizeof(defaults) / sizeof(defaults[0]));
+
+	for (int i = 0; i < server_count; i++) {
+		if (query_dns_a_direct(host, servers[i], wan_ip, wan_dev, timeout_ms, out_ip))
 			return 1;
 	}
 
