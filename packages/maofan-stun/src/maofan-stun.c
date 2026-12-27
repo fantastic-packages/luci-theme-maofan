@@ -764,7 +764,8 @@ int main(int argc, char **argv) {
 	/* Resolve Server IPv4 Address */
 	uint32_t ip1 = 0;
 	if (!resolve_host(server, overwrite_ip, wan_ip, wan_dev, dns_list, dns_count, timeout_ms, &ip1)) {
-		print_result(0, server, server_port, NULL, NULL, 0, mapping_behavior, filtering_behavior, "DnsFailed",
+		print_result(0, server, server_port, NULL, NULL, 0,
+		             mapping_behavior, filtering_behavior, "DnsFailed",
 		             "STUN 服务器无可用 IPv4 解析", "STUN 服务器无可用 IPv4 解析");
 		return 1;
 	}
@@ -774,13 +775,15 @@ int main(int argc, char **argv) {
 	/* Use one UDP socket for Binding Test and both Mapping and Filtering Behavior Tests. */
 	int fd = create_bound_udp(wan_ip, wan_dev, local_port);
 	if (fd < 0) {
-		print_result(0, server, server_port, ip1_str, NULL, 0, mapping_behavior, filtering_behavior, "BindFailed",
+		print_result(0, server, server_port, ip1_str, NULL, 0,
+		             mapping_behavior, filtering_behavior, "BindFailed",
 		             "无法绑定 WAN 出口 UDP 套接字", "无法绑定 WAN 出口 UDP 套接字");
 		return 1;
 	}
 	if (!enable_pktinfo(fd)) {
 		close(fd);
-		print_result(0, server, server_port, ip1_str, NULL, 0, mapping_behavior, filtering_behavior, "PktInfoFailed",
+		print_result(0, server, server_port, ip1_str, NULL, 0,
+		             mapping_behavior, filtering_behavior, "PktInfoFailed",
 		             "无法启用 UDP 目的地址信息", "无法设置 IP_PKTINFO");
 		return 1;
 	}
@@ -791,10 +794,12 @@ int main(int argc, char **argv) {
 	if (status_bind != STUN_REQ_OK) {
 		close(fd);
 		if (status_bind != STUN_REQ_TIMEOUT) {
-			print_result(0, server, server_port, ip1_str, NULL, 0, mapping_behavior, filtering_behavior, "UnsupportedServer",
+			print_result(0, server, server_port, ip1_str, NULL, 0,
+			             mapping_behavior, filtering_behavior, "UnsupportedServer",
 			             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 		} else {
-			print_result(0, server, server_port, ip1_str, NULL, 0, mapping_behavior, filtering_behavior, "BindingFailed",
+			print_result(0, server, server_port, ip1_str, NULL, 0,
+			             mapping_behavior, filtering_behavior, "BindingFailed",
 			             "STUN 服务器无响应", "STUN 服务器无响应");
 		}
 		return 1;
@@ -823,7 +828,8 @@ int main(int argc, char **argv) {
 	/* OTHER-ADDRESS is required for NAT mapping/filtering behavior tests. */
 	if (!result_bind.other.valid || result_bind.other.ip == ip1 || result_bind.other.port == server_port) {
 		close(fd);
-		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, mapping_behavior, filtering_behavior, "UnsupportedServer",
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+		             mapping_behavior, filtering_behavior, "UnsupportedServer",
 		             "已获取公网 IPv4；服务器未返回完整探测所需的替代地址",
 		             "服务器未返回 OTHER-ADDRESS/CHANGED-ADDRESS");
 		return 0;
@@ -842,7 +848,8 @@ int main(int argc, char **argv) {
 		filtering_behavior = FILTERING_BEHAVIOR_ENDPOINT_INDEPENDENT;
 	} else if (status_filter != STUN_REQ_TIMEOUT) {
 		close(fd);
-		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, mapping_behavior, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
+		print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+		             mapping_behavior, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
 		             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 		return 1;
 	} else {
@@ -853,7 +860,8 @@ int main(int argc, char **argv) {
 			filtering_behavior = FILTERING_BEHAVIOR_ADDRESS_DEPENDENT;
 		} else if (status_filter2 != STUN_REQ_TIMEOUT) {
 			close(fd);
-			print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port, mapping_behavior, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
+			print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
+			             mapping_behavior, FILTERING_BEHAVIOR_UNSUPPORTED_SERVER, "UnsupportedServer",
 			             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 			return 1;
 		/* Address and Port Dependent OR Unsupported Server */
@@ -879,7 +887,7 @@ int main(int argc, char **argv) {
 				             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 			} else {
 				print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
-					         MAPPING_BEHAVIOR_FAIL, filtering_behavior, "BindingFailed",
+				             MAPPING_BEHAVIOR_FAIL, filtering_behavior, "BindingFailed",
 				             "STUN 备用地址无响应", "STUN 备用地址无响应");
 			}
 			return 1;
@@ -900,7 +908,7 @@ int main(int argc, char **argv) {
 					             "STUN 服务器返回不兼容", "STUN 服务器返回不兼容");
 				} else {
 					print_result(0, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
-						         MAPPING_BEHAVIOR_FAIL, filtering_behavior, "BindingFailed",
+					             MAPPING_BEHAVIOR_FAIL, filtering_behavior, "BindingFailed",
 					             "STUN 备用地址无响应", "STUN 备用地址无响应");
 				}
 				return 1;
@@ -919,6 +927,7 @@ int main(int argc, char **argv) {
 	char note[512];
 	make_nat_note(mapping_behavior, filtering_behavior, note, sizeof(note));
 	print_result(1, server, server_port, ip1_str, pub_str, result_bind.mapped.port,
-	             mapping_behavior, filtering_behavior, "Ok", note, NULL);
+	             mapping_behavior, filtering_behavior, "Ok",
+	             note, NULL);
 	return 0;
 }
