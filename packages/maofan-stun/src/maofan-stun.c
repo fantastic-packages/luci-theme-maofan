@@ -383,7 +383,7 @@ static int resolve_host(const char *host, const char *overwrite_ip,
 }
 
 static int parse_addr_attr(const uint8_t *v, uint16_t len, int is_xor, addr4_t *out) {
-	if (len != 8 || v[1] != 1) return 0;
+	if (len != 8 || v[0] != 0 || v[1] != 1) return 0;
 	uint16_t port = rd16(v + 2);
 	uint32_t ip_h = rd32(v + 4);
 	if (is_xor) {
@@ -429,7 +429,9 @@ static int parse_stun_resp(const uint8_t *buf, size_t len, const uint8_t tid[12]
 			if (parse_addr_attr(buf + i, n, 1, &a)) out->mapped = a;
 		} else if (t == ATTR_MAPPED_ADDR && !out->mapped.valid) {
 			if (parse_addr_attr(buf + i, n, 0, &a)) out->mapped = a;
-		} else if (t == ATTR_OTHER_ADDR || t == ATTR_CHANGED_ADDR) {
+		} else if (t == ATTR_OTHER_ADDR) {
+			if (parse_addr_attr(buf + i, n, 0, &a)) out->other = a;
+		} else if (t == ATTR_CHANGED_ADDR && !out->other.valid) {
 			if (parse_addr_attr(buf + i, n, 0, &a)) out->other = a;
 		} else if (t == ATTR_RESP_ORIGIN) {
 			if (!parse_addr_attr(buf + i, n, 0, &a)) return 0;
@@ -456,6 +458,7 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 	if (!fill_random(tid, sizeof(tid))) return STUN_REQ_PARSE_FAILED;
 
 	size_t attr_len = change_flags ? 8 : 0;
+	size_t request_len = 20 + attr_len;
 	wr16(pkt + 0, STUN_BINDING_REQ);
 	wr16(pkt + 2, (uint16_t)attr_len);
 	wr32(pkt + 4, STUN_MAGIC_COOKIE);
@@ -480,12 +483,21 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 
 	uint8_t rx[2048];
 	for (int attempt = 0; attempt < 2; attempt++) {
-		if (sendto(fd, pkt, 20 + attr_len, 0, (struct sockaddr *)&dest, sizeof(dest)) < 0)
-			return STUN_REQ_TIMEOUT;
+		ssize_t sent;
+		do {
+			sent = sendto(fd, pkt, request_len, 0, (struct sockaddr *)&dest, sizeof(dest));
+		} while (sent < 0 && errno == EINTR);
+		if (sent != (ssize_t)request_len) return STUN_REQ_TIMEOUT;
+
 		for (int k = 0; k < 4; k++) {
 			struct pollfd pfd = { .fd = fd, .events = POLLIN };
 			int pr = poll(&pfd, 1, timeout_ms);
-			if (pr <= 0 || !(pfd.revents & POLLIN)) break;
+			if (pr < 0) {
+				if (errno == EINTR) continue;
+				break;
+			}
+			if (pr == 0 || !(pfd.revents & POLLIN)) break;
+
 			struct sockaddr_in from;
 			struct iovec iov = { .iov_base = rx, .iov_len = sizeof(rx) };
 			union {
@@ -501,7 +513,15 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 				.msg_controllen = sizeof(control.buf)
 			};
 			ssize_t n = recvmsg(fd, &msg, 0);
-			if (n < 20) continue;
+			if (n < 0) {
+				if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)
+					continue;
+				break;
+			}
+			if (n < 20 || rd16(rx) != STUN_BINDING_RESP ||
+			    rd32(rx + 4) != STUN_MAGIC_COOKIE ||
+			    memcmp(rx + 8, tid, sizeof(tid)) != 0)
+				continue;
 
 			uint32_t local_ip = 0;
 			int local_ip_valid = 0;
@@ -543,6 +563,8 @@ static int stun_request(int fd, uint32_t dest_ip, uint16_t dest_port,
 						continue;
 					}
 					break;
+				default:
+					return STUN_REQ_PARSE_FAILED;
 			}
 			from_unexpected = 0;
 
