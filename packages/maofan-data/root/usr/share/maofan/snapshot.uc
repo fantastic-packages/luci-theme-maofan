@@ -1228,9 +1228,22 @@ sort(offline_list, (a, b) => {
 	return tb - ta;
 });
 
-let stun_host = cfg.get('maofan', 'main', 'stun_host') ?? 'stun6.gou.fan';
+let stun_hosts = cfg.get('maofan', 'main', 'stun_host') ?? [
+	'stun6.gou.fan',
+	'stun.miwifi.com'
+];
+if (type(stun_hosts) != 'array')
+	stun_hosts = [stun_hosts];
+
+let stun_host_set = {};
+for (let host in stun_hosts) {
+	let name = lc(trim(split(host, ':')[0]));
+	if (length(name))
+		stun_host_set[name] = true;
+}
+
 let raw_nat = parse(fs.readfile('/tmp/maofan-nat.json'));
-function match_wan_nat(raw_n, w, shost) {
+function match_wan_nat(raw_n, w) {
 	if (!raw_n || type(raw_n) != 'object' || !w)
 		return null;
 	let entry = raw_n.wans?.[w.name];
@@ -1238,7 +1251,8 @@ function match_wan_nat(raw_n, w, shost) {
 		entry = raw_n;
 	if (!entry || type(entry) != 'object')
 		return null;
-	if (entry.wan_ip != w.ip || entry.device != w.device || entry.server != shost)
+	let server = type(entry.server) == 'string' ? lc(entry.server) : '';
+	if (entry.wan_ip != w.ip || entry.device != w.device || !(server in stun_host_set))
 		return null;
 	return entry;
 }
@@ -1311,7 +1325,7 @@ for (let w in wan_info.wans) {
 		? (cache.wan_latencies[w.name].miss ?? 0)
 		: null;
 	let wrate = cache_valid ? (cache.wan_rates?.[w.name] ?? null) : null;
-	let wnat = match_wan_nat(raw_nat, w, stun_host);
+	let wnat = match_wan_nat(raw_nat, w);
 	push(wans_out, {
 		name: w.name,
 		label: w.label,
