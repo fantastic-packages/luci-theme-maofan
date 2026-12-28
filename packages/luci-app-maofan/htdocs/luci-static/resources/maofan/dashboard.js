@@ -2967,10 +2967,10 @@ function mount(root, api) {
 			natInfo = { text: '检测中…', cls: 'info' };
 		else if (activeNat && s.time - activeNat.time > 86400)
 			natInfo = { text: '检测已过期', cls: 'muted' };
-		else if (activeNat && activeNat.type === 'unknown' && activeNat.error && activeNat.error.indexOf('maofan-stun') >= 0)
+		else if (activeNat && activeNat.legacy_type === 'unknown' && activeNat.error && activeNat.error.indexOf('maofan-stun') >= 0)
 			natInfo = { text: '需在线检测', cls: 'muted' };
 		else
-			natInfo = natMap[(activeNat || {}).type] || { text: '尚未检测', cls: 'muted' };
+			natInfo = natMap[(activeNat || {}).legacy_type] || { text: '尚未检测', cls: 'muted' };
 
 		var longNatBadge = natInfo.text.length >= 16;
 		ui.natBadge.className = 'mf-badge ' + natInfo.cls + (longNatBadge ? ' is-compact' : '');
