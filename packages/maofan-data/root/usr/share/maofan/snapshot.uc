@@ -620,6 +620,10 @@ function collect_features() {
 	});
 	let flowcone_on = flowcone_cfg_on && (fs.access('/var/run/flowcone.dev') || fs.access('/tmp/run/flowcone.dev'));
 
+	// Detect muink/openwrt-einat-ebpf eBPF FullCone NAT
+	let einat_on = !!(cfg.get('einat', 'config', 'enabled') == '1' &&
+		bus.call('service', 'list', {name:'einat'})?.einat?.instances.einat.running);
+
 	// Detect standalone fullconenat package (e.g. GL.iNet /etc/config/fullconenat)
 	let gl_fc = false;
 	cfg.foreach('fullconenat', null, (s) => {
@@ -629,9 +633,11 @@ function collect_features() {
 
 	// When TurboACC explicitly configures fullcone, follow it instead of stale firewall.@defaults[0].fullcone
 	let fullcone = {
-		enabled: flowcone_on || gl_fc || (ta_has_fc ? ta_fc : fw_fc),
-		label: flowcone_on ? 'FlowCone' : 'FullCone NAT',
-		provider: flowcone_on ? 'flowcone' : null
+		enabled: flowcone_on || einat_on || gl_fc || (ta_has_fc ? ta_fc : fw_fc),
+		label: flowcone_on ? 'FlowCone' :
+		       einat_on ? 'Einat' : 'FullCone NAT',
+		provider: flowcone_on ? 'flowcone' :
+		          einat_on ? 'einat' : null
 	};
 
 	return { offload, congestion, fullcone };

@@ -3401,10 +3401,14 @@ function mount(root, api) {
 		var ccaCls = cca.enabled ? 'is-on' : (ccaAlgoRaw === 'cubic' ? 'is-info' : 'is-off');
 		var fc = feat.fullcone || {};
 		var fcOn = !!fc.enabled;
-		var fcText = fcOn ? (fc.provider === 'flowcone' ? 'FlowCone' : '已开启') : '已关闭';
-		var fcTip = fcOn
-			? (fc.provider === 'flowcone' ? 'FlowCone eBPF 全锥形 NAT 已开启' : '全锥形 NAT 已开启')
-			: '全锥形 NAT 当前已关闭';
+		var fcText = fcOn ? (
+			fc.provider === 'flowcone' ? 'FlowCone' :
+			fc.provider === 'einat' ? 'Einat' :
+			'已开启') : '已关闭';
+		var fcTip = fcOn ? (
+			fc.provider === 'flowcone' ? 'FlowCone eBPF 全锥形 NAT 已开启' :
+			fc.provider === 'einat' ? 'Einat eBPF 全锥形 NAT 已开启' :
+			'全锥形 NAT 已开启') : '全锥形 NAT 当前已关闭';
 
 		ui.featuresWrap.replaceChildren(
 			makeFeatTile('流量加速', offText, offCls, off.mode === 'hw' ? ('已开启' + offText + '（最佳性能）') : (off.enabled ? ('当前为' + (off.label || offText) + '（软件加速，未开启硬件加速）') : '未开启硬件加速、SFE 或软件流量卸载')),
