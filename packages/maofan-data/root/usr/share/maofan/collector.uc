@@ -36,7 +36,11 @@ signal('SIGTERM', () => { running = false; });
 signal('SIGINT', () => { running = false; });
 
 const cfg = cursor();
-let stun_host = cfg.get('maofan', 'main', 'stun_host') ?? 'stun6.gou.fan';
+let stun_hostnames = uci.get('maofan', 'main', 'stun_host');
+stun_hostnames = stun_hostnames ? map(stun_hostnames, host => split(host, ':')[0]) : [
+	'stun6.gou.fan',
+	'stun.miwifi.com'
+];
 let auto_nat = (cfg.get('maofan', 'main', 'auto_nat') ?? '1') != '0';
 let wallpaper_mode = lc(trim(cfg.get('maofan', 'main', 'wallpaper_mode') ?? 'bing'));
 let wifi_query_mode = lc(trim('' + (cfg.get('maofan', 'main', 'wifi_query') ?? 'auto')));
@@ -818,7 +822,7 @@ function maybe_trigger_nat(now, mono, wan_info) {
 				need = true;
 				break;
 			}
-			if (wnat.wan_ip != w.ip || wnat.device != w.device || wnat.server != stun_host) {
+			if (wnat.wan_ip != w.ip || wnat.device != w.device || !(wnat.server in stun_hostnames)) {
 				need = true;
 				break;
 			}
