@@ -36,7 +36,7 @@ signal('SIGTERM', () => { running = false; });
 signal('SIGINT', () => { running = false; });
 
 const cfg = cursor();
-let stun_hostnames = uci.get('maofan', 'main', 'stun_host');
+let stun_hostnames = cfg.get('maofan', 'main', 'stun_host');
 stun_hostnames = stun_hostnames ? map(stun_hostnames, host => split(host, ':')[0]) : [
 	'stun6.gou.fan',
 	'stun.miwifi.com'

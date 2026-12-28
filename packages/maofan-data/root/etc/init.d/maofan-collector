@@ -18,7 +18,6 @@ start_service() {
 	procd_set_param stdout 0
 	procd_set_param stderr 1
 
-	if [ "$auto_nat" -eq 1 ]; then
 	# configure firewall
 	procd_open_data
 	json_add_array firewall
@@ -28,12 +27,10 @@ start_service() {
 		json_add_string family 'ipv4'
 		json_add_string proto 'udp'
 		json_add_string src "*"
-		json_add_string dest ''
 		json_add_string dest_port "$listen_port"
 		json_close_object
 	json_close_array
 	procd_close_data
-	fi
 
 	procd_close_instance
 }

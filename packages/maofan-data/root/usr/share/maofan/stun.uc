@@ -104,10 +104,14 @@ function query_doh_a(domain) {
 	return null;
 }
 
+function is_safe_dev(dev) {
+	return type(dev) == 'string' && match(dev, /^[A-Za-z0-9_.:-]{1,32}$/);
+}
+
 function run_native_stun(target_host, target_port, wan_ip, wan_dev, wan_status, listen_port, overwrite_ip) {
 	if (!match(target_host, /^[A-Za-z0-9.-]{1,253}$/))
 		return null;
-	const args = [STUN_BIN, target_host, '' + target_port];
+	const args = [STUN_BIN];
 	if (is_ipv4_literal(wan_ip)) {
 		push(args, '-b');
 		push(args, wan_ip);
@@ -133,6 +137,9 @@ function run_native_stun(target_host, target_port, wan_ip, wan_dev, wan_status, 
 			}
 		}
 	}
+
+	push(args, target_host);
+	push(args, '' + target_port);
 
 	let cmd = '';
 	for (let i = 0; i < length(args); i++) {
@@ -246,7 +253,7 @@ function probe_single_wan(w, candidates, has_bin, prev_entry) {
 	return { entry: res, preserved: false };
 }
 
-let wan_info = discover_wans(c, ubus_call);
+let wan_info = discover_wans(uci, ubus_call);
 let targets = length(wan_info.wans) ? wan_info.wans : [{ name: 'wan', up: false, ip: null, device: null, status: {} }];
 
 let prev_nat = null;
@@ -261,7 +268,7 @@ let wans_result = {};
 let all_preserved = true;
 for (let w in targets) {
 	let prev_entry = prev_nat?.wans?.[w.name];
-	if (!prev_entry && prev_nat && !prev_nat.wans && prev_nat.wan_ip == w.ip && prev_nat.device == w.device && prev_nat.listen_port == w.listen_port)
+	if (!prev_entry && prev_nat && !prev_nat.wans && prev_nat.wan_ip == w.ip && prev_nat.device == w.device && prev_nat.listen_port == listen_port)
 		prev_entry = prev_nat;
 	let out = probe_single_wan(w, candidates, has_bin, prev_entry);
 	wans_result[w.name] = out.entry;
