@@ -10,7 +10,7 @@ define Package/maofan-data
   SECTION:=luci
   CATEGORY:=LuCI
   TITLE:=MaoFan OpenWrt telemetry collector & backend
-  DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-ubus +ucode-mod-uci +rpcd
+  DEPENDS:=+ucode +ucode-mod-fs +ucode-mod-ubus +ucode-mod-uci +rpcd +maofan-stun
 endef
 
 define Build/Compile
